@@ -58,12 +58,61 @@ BOOTSTRAP_BBOX_SEEDS = [
     ("9", 601, 273, 619, 301),
 ]
 
+# Extra seeds from c3 layout to cover ranks that were missing/weak before.
+C3_START_SEEDS = [
+    ("J", 405, 473),
+    ("J", 405, 515),
+    ("10", 482, 515),
+    ("9", 558, 473),
+    ("9", 558, 515),
+    ("4", 863, 473),
+    ("4", 863, 515),
+    ("3", 939, 473),
+    ("3", 939, 515),
+    ("2", 1016, 473),
+    ("2", 1016, 515),
+]
+
+C3_BBOX_SEEDS: List[Tuple[str, int, int, int, int]] = [
+    ("4", 865, 473, 899, 519),
+    ("4", 865, 515, 899, 561),
+    ("3", 941, 473, 975, 519),
+    ("3", 941, 515, 975, 561),
+    ("2", 1018, 473, 1052, 519),
+    ("2", 1018, 515, 1052, 561),
+]
+
+# Extra joker-style seeds from c4/c5.
+C4_START_SEEDS = [
+    ("JOKER", 234, 513),
+    ("JOKER", 315, 513),
+]
+C5_START_SEEDS = [
+    ("JOKER", 274, 513),
+    ("JOKER", 356, 513),
+]
+
+# Ensure these ranks exist in templates.
+REQUIRED_RANKS = {"2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "JOKER"}
+
+# For selected ranks, keep at least N template variants to improve robustness.
+MIN_TEMPLATE_TARGETS = {
+    "2": 3,
+    "3": 5,
+    "4": 4,
+    "9": 2,
+    "10": 2,
+    "J": 2,
+    "JOKER": 6,
+}
+
 
 @dataclass
 class DetectResult:
     rank: str
     score: float
     bbox: Tuple[int, int, int, int]
+    is_wildcard: bool = False
 
 
 def load_rgb(path: Path) -> np.ndarray:
@@ -77,6 +126,44 @@ def save_mask(path: Path, mask: np.ndarray) -> None:
 
 def ensure_uint8_binary(mask: np.ndarray) -> np.ndarray:
     return (mask > 0).astype(np.uint8)
+
+
+def prune_rank_components(mask: np.ndarray) -> np.ndarray:
+    mask = ensure_uint8_binary(mask).astype(bool)
+    if mask.sum() == 0:
+        return ensure_uint8_binary(mask)
+
+    labels, n = ndi.label(mask)
+    if n <= 1:
+        return ensure_uint8_binary(mask)
+
+    objs = ndi.find_objects(labels)
+    h, w = mask.shape
+    comps = []
+    for i, sl in enumerate(objs, start=1):
+        if sl is None:
+            continue
+        area = int((labels[sl] == i).sum())
+        y0, y1 = sl[0].start, sl[0].stop
+        x0, x1 = sl[1].start, sl[1].stop
+        comps.append((i, area, y0, y1, x0, x1))
+    if not comps:
+        return ensure_uint8_binary(mask)
+
+    # Keep original mask for tall multi-component glyphs (e.g. JOKER vertical text).
+    if len(comps) >= 4 and mask.shape[0] > mask.shape[1] * 1.2:
+        return ensure_uint8_binary(mask)
+
+    max_area = max(c[1] for c in comps)
+    area_thr = max(8, int(max_area * 0.22))
+    y0_thr = int(h * 0.82)
+    keep_ids = [cid for cid, area, y0, *_ in comps if area >= area_thr and y0 <= y0_thr]
+
+    if not keep_ids:
+        keep_ids = [max(comps, key=lambda c: c[1])[0]]
+
+    pruned = np.isin(labels, keep_ids)
+    return ensure_uint8_binary(pruned)
 
 
 def extract_foreground_mask(crop_rgb: np.ndarray) -> np.ndarray | None:
@@ -96,6 +183,7 @@ def extract_foreground_mask(crop_rgb: np.ndarray) -> np.ndarray | None:
     fg = ndi.binary_closing(fg, structure=np.ones((2, 2)))
     fg = ndi.binary_fill_holes(fg)
 
+    fg = prune_rank_components(fg)
     ys, xs = np.where(fg)
     if xs.size == 0:
         return None
@@ -124,16 +212,40 @@ def scaled(value: int, width: int) -> int:
     return max(1, int(round(value * (width / REFERENCE_W))))
 
 
-def bootstrap_templates(reference_image: Path, template_dir: Path) -> None:
+def template_rank_counts(template_dir: Path) -> Counter:
+    counts: Counter = Counter()
+    if not template_dir.exists():
+        return counts
+    for p in template_dir.glob("*.png"):
+        rank = p.stem.split("_", 1)[0].upper()
+        counts[rank] += 1
+    return counts
+
+
+def append_templates_from_image(
+    reference_image: Path,
+    template_dir: Path,
+    start_seeds: List[Tuple[str, int, int]],
+    bbox_seeds: List[Tuple[str, int, int, int, int]],
+    min_targets: Dict[str, int] | None = None,
+) -> None:
+    if not reference_image.exists():
+        return
+    min_targets = min_targets or {}
+
     img = load_rgb(reference_image)
     h, w = img.shape[:2]
     sx = w / REFERENCE_W
     sy = h / REFERENCE_H
 
     template_dir.mkdir(parents=True, exist_ok=True)
-    index = defaultdict(int)
+    counts = template_rank_counts(template_dir)
 
-    for rank, edge_x, top_y in BOOTSTRAP_START_SEEDS:
+    for rank, edge_x, top_y in start_seeds:
+        rank = rank.upper()
+        target = min_targets.get(rank, 1)
+        if counts.get(rank, 0) >= target:
+            continue
         x0 = int(round((edge_x + 2) * sx))
         y0 = int(round((top_y + 2) * sy))
         x1 = min(w, x0 + int(round(RANK_WIN_W * sx)))
@@ -141,10 +253,14 @@ def bootstrap_templates(reference_image: Path, template_dir: Path) -> None:
         fg = extract_foreground_mask(img[y0:y1, x0:x1])
         if fg is None:
             continue
-        index[rank] += 1
-        save_mask(template_dir / f"{rank}_{index[rank]}.png", fg)
+        counts[rank] += 1
+        save_mask(template_dir / f"{rank}_{counts[rank]}.png", fg)
 
-    for rank, x0_ref, y0_ref, x1_ref, y1_ref in BOOTSTRAP_BBOX_SEEDS:
+    for rank, x0_ref, y0_ref, x1_ref, y1_ref in bbox_seeds:
+        rank = rank.upper()
+        target = min_targets.get(rank, 1)
+        if counts.get(rank, 0) >= target:
+            continue
         x0 = int(round(x0_ref * sx))
         y0 = int(round(y0_ref * sy))
         x1 = int(round(x1_ref * sx))
@@ -152,8 +268,63 @@ def bootstrap_templates(reference_image: Path, template_dir: Path) -> None:
         fg = extract_foreground_mask(img[y0:y1, x0:x1])
         if fg is None:
             continue
-        index[rank] += 1
-        save_mask(template_dir / f"{rank}_{index[rank]}.png", fg)
+        counts[rank] += 1
+        save_mask(template_dir / f"{rank}_{counts[rank]}.png", fg)
+
+
+def bootstrap_templates(reference_image: Path, template_dir: Path) -> None:
+    append_templates_from_image(
+        reference_image=reference_image,
+        template_dir=template_dir,
+        start_seeds=BOOTSTRAP_START_SEEDS,
+        bbox_seeds=BOOTSTRAP_BBOX_SEEDS,
+    )
+
+
+def ensure_templates(template_dir: Path, bootstrap_ref: Path) -> None:
+    template_dir.mkdir(parents=True, exist_ok=True)
+    if bootstrap_ref.exists():
+        bootstrap_templates(bootstrap_ref, template_dir)
+
+    # Enrich with extra known seeds when available.
+    append_templates_from_image(
+        reference_image=Path("card1.png"),
+        template_dir=template_dir,
+        start_seeds=BOOTSTRAP_START_SEEDS,
+        bbox_seeds=BOOTSTRAP_BBOX_SEEDS,
+    )
+    append_templates_from_image(
+        reference_image=Path("c3.png"),
+        template_dir=template_dir,
+        start_seeds=C3_START_SEEDS,
+        bbox_seeds=C3_BBOX_SEEDS,
+        min_targets=MIN_TEMPLATE_TARGETS,
+    )
+    append_templates_from_image(
+        reference_image=Path("c4.png"),
+        template_dir=template_dir,
+        start_seeds=C4_START_SEEDS,
+        bbox_seeds=[],
+        min_targets=MIN_TEMPLATE_TARGETS,
+    )
+    append_templates_from_image(
+        reference_image=Path("c5.png"),
+        template_dir=template_dir,
+        start_seeds=C5_START_SEEDS,
+        bbox_seeds=[],
+        min_targets=MIN_TEMPLATE_TARGETS,
+    )
+
+    # If required ranks are still missing, we keep running, but this helps diagnose issues.
+    counts = template_rank_counts(template_dir)
+    missing = sorted([r for r in REQUIRED_RANKS if counts.get(r, 0) == 0])
+    if missing:
+        print(
+            json.dumps(
+                {"warning": "missing_template_ranks", "ranks": missing},
+                ensure_ascii=False,
+            )
+        )
 
 
 def load_templates(template_dir: Path) -> Dict[str, List[np.ndarray]]:
@@ -161,7 +332,8 @@ def load_templates(template_dir: Path) -> Dict[str, List[np.ndarray]]:
     for p in sorted(template_dir.glob("*.png")):
         rank = p.stem.split("_", 1)[0].upper()
         arr = np.array(Image.open(p).convert("L"))
-        mask = normalize_mask(arr > 127)
+        mask = prune_rank_components(arr > 127)
+        mask = normalize_mask(mask)
         templates[rank].append(mask)
     return dict(templates)
 
@@ -192,8 +364,9 @@ def find_hand_card_edges(img: np.ndarray) -> Tuple[np.ndarray, int, int, List[in
             selected.append(x)
     selected.sort()
 
-    x_min = int(w * 0.22)
-    x_max = int(w * 0.78)
+    # Keep almost full width so side columns are not dropped on wider hand layouts.
+    x_min = int(w * 0.02)
+    x_max = int(w * 0.95)
     selected = [x for x in selected if x_min <= x <= x_max]
     return white, y0, y1, selected
 
@@ -204,7 +377,7 @@ def detect_card_tops_for_edge(
     offsets_ref = [8, 12, 16, 20, 24, 28, 32]
     offsets = sorted({scaled(v, img_w) for v in offsets_ref})
     strip_w = max(4, scaled(8, img_w))
-    dedupe_gap = max(10, scaled(18, img_w))
+    dedupe_gap = max(16, scaled(30, img_w))
     expected_step = max(24, scaled(42, img_w))
 
     y_low = int(img_h * 0.49)
@@ -290,6 +463,76 @@ def build_text_mask_near_cards(img: np.ndarray) -> np.ndarray:
     return text
 
 
+def yellow_heart_score(crop_rgb: np.ndarray) -> Tuple[int, float]:
+    if crop_rgb.size == 0:
+        return 0, 0.0
+    r = crop_rgb[:, :, 0]
+    g = crop_rgb[:, :, 1]
+    b = crop_rgb[:, :, 2]
+    mask = (
+        (r > 180)
+        & (g > 120)
+        & (b < 140)
+        & ((r - g) < 120)
+        & ((r - g) > -10)
+    )
+    count = int(mask.sum())
+    frac = float(mask.mean()) if mask.size else 0.0
+    return count, frac
+
+
+def white_card_fraction(crop_rgb: np.ndarray) -> float:
+    if crop_rgb.size == 0:
+        return 0.0
+    r = crop_rgb[:, :, 0]
+    g = crop_rgb[:, :, 1]
+    b = crop_rgb[:, :, 2]
+    white = (r > 205) & (g > 205) & (b > 205)
+    return float(white.mean()) if white.size else 0.0
+
+
+def wildcard_probe_window(
+    bbox: Tuple[int, int, int, int], img_w: int, img_h: int, mode: str
+) -> Tuple[int, int, int, int]:
+    x0, y0, x1, y1 = bbox
+    bw = x1 - x0
+    bh = y1 - y0
+    if mode == "hand":
+        wx0 = min(img_w, x1 - scaled(2, img_w))
+        wy0 = max(0, y0 + max(0, int(bh * 0.12)))
+        wx1 = min(img_w, wx0 + max(12, int(bw * 1.0)))
+        wy1 = min(img_h, wy0 + max(18, int(bh * 0.88)))
+    else:
+        wx0 = max(0, x0)
+        wy0 = min(img_h, y1 - scaled(1, img_w))
+        wx1 = min(img_w, wx0 + max(18, int(bw * 1.1)))
+        wy1 = min(img_h, wy0 + max(18, int(bh * 0.7)))
+    return wx0, wy0, wx1, wy1
+
+
+def mark_wildcards(img: np.ndarray, results: List[DetectResult], mode: str) -> List[DetectResult]:
+    h, w = img.shape[:2]
+    out: List[DetectResult] = []
+    for item in results:
+        wx0, wy0, wx1, wy1 = wildcard_probe_window(item.bbox, w, h, mode)
+        crop = img[wy0:wy1, wx0:wx1]
+        count, frac = yellow_heart_score(crop)
+        white_frac = white_card_fraction(crop)
+        if mode == "hand":
+            is_wildcard = count >= 80 and frac >= 0.045 and white_frac >= 0.22
+        else:
+            is_wildcard = count >= 80 and frac >= 0.045 and white_frac >= 0.15
+        out.append(
+            DetectResult(
+                rank=item.rank,
+                score=item.score,
+                bbox=item.bbox,
+                is_wildcard=is_wildcard,
+            )
+        )
+    return out
+
+
 def detect_table_ranks(
     img: np.ndarray, templates: Dict[str, List[np.ndarray]], min_score: float = 0.40
 ) -> List[DetectResult]:
@@ -306,9 +549,9 @@ def detect_table_ranks(
     max_bh = max(min_bh + 1, scaled(38, w))
     min_area = max(60, scaled(80, w))
 
-    y_min = int(h * 0.30)
-    y_max = int(h * 0.48)
-    x_min = int(w * 0.40)
+    y_min = int(h * 0.12)
+    y_max = int(h * 0.46)
+    x_min = int(w * 0.08)
     x_max = int(w * 0.92)
 
     for i in range(1, n + 1):
@@ -373,7 +616,37 @@ def smooth_column_predictions(results: List[DetectResult]) -> List[DetectResult]
             if mode_count >= 2 and rank != mode_rank and item.score < 0.76:
                 # Helps stacked same-rank columns (e.g. K/K/K, Q/Q/Q).
                 rank = mode_rank
-            out.append(DetectResult(rank=rank, score=item.score, bbox=item.bbox))
+            out.append(
+                DetectResult(
+                    rank=rank,
+                    score=item.score,
+                    bbox=item.bbox,
+                    is_wildcard=item.is_wildcard,
+                )
+            )
+
+        # For two-card stacked columns, top rank is often partially occluded.
+        # If top confidence is weak and bottom is strong, trust bottom rank.
+        if len(items) == 2:
+            top, bottom = items[0], items[1]
+            y_gap = bottom.bbox[1] - top.bbox[1]
+            if (
+                24 <= y_gap <= 60
+                and bottom.score >= 0.72
+                and top.rank != bottom.rank
+                and (top.score < 0.70 or top.score + 0.15 < bottom.score)
+            ):
+                out = [
+                    DetectResult(
+                        rank=bottom.rank,
+                        score=top.score,
+                        bbox=top.bbox,
+                        is_wildcard=top.is_wildcard,
+                    )
+                    if (r.bbox == top.bbox)
+                    else r
+                    for r in out
+                ]
     out.sort(key=lambda x: (x.bbox[0], x.bbox[1]))
     return out
 
@@ -419,7 +692,8 @@ def draw_debug(img: np.ndarray, results: Iterable[DetectResult], output_path: Pa
     for r in results:
         x0, y0, x1, y1 = r.bbox
         draw.rectangle([x0, y0, x1, y1], outline=(255, 0, 0), width=2)
-        draw.text((x0, max(0, y0 - 14)), f"{r.rank}:{r.score:.2f}", fill=(255, 255, 0))
+        suffix = "*" if r.is_wildcard else ""
+        draw.text((x0, max(0, y0 - 14)), f"{r.rank}{suffix}:{r.score:.2f}", fill=(255, 255, 0))
     pil.save(output_path)
 
 
@@ -449,40 +723,55 @@ def main() -> None:
     if not image_path.exists():
         raise FileNotFoundError(f"Image not found: {image_path}")
 
-    if not template_dir.exists() or not list(template_dir.glob("*.png")):
-        if bootstrap_ref.exists():
-            bootstrap_templates(bootstrap_ref, template_dir)
-        else:
-            raise FileNotFoundError(
-                f"Template dir is empty and bootstrap reference is missing: {bootstrap_ref}"
-            )
+    if not bootstrap_ref.exists() and (not template_dir.exists() or not list(template_dir.glob("*.png"))):
+        raise FileNotFoundError(
+            f"Template dir is empty and bootstrap reference is missing: {bootstrap_ref}"
+        )
+    ensure_templates(template_dir, bootstrap_ref)
 
     templates = load_templates(template_dir)
     if not templates:
         raise RuntimeError("No templates loaded. Check template directory.")
 
     img = load_rgb(image_path)
-    results = detect_hand_ranks(img, templates)
-    table_results = detect_table_ranks(img, templates)
+    results = mark_wildcards(img, detect_hand_ranks(img, templates), mode="hand")
+    table_results = mark_wildcards(img, detect_table_ranks(img, templates), mode="table")
 
     hand_ranks = [r.rank for r in results]
     table_ranks = [r.rank for r in table_results]
+    hand_cards = [{"rank": r.rank, "wildcard": r.is_wildcard} for r in results]
+    table_cards = [{"rank": r.rank, "wildcard": r.is_wildcard} for r in table_results]
     counts = dict(sorted(Counter(hand_ranks).items()))
     table_counts = dict(sorted(Counter(table_ranks).items()))
+    wildcard_count = sum(1 for r in [*results, *table_results] if r.is_wildcard)
     output = {
         "image": str(image_path),
         "detected_count": len(results) + len(table_results),
         "hand_detected_count": len(results),
         "table_detected_count": len(table_results),
+        "wildcard_count": wildcard_count,
         "hand_ranks": hand_ranks,
         "table_ranks": table_ranks,
+        "hand_cards": hand_cards,
+        "table_cards": table_cards,
         "rank_counts": counts,
         "table_rank_counts": table_counts,
         "detections": [
-            {"rank": r.rank, "score": round(r.score, 4), "bbox": list(r.bbox)} for r in results
+            {
+                "rank": r.rank,
+                "wildcard": r.is_wildcard,
+                "score": round(r.score, 4),
+                "bbox": list(r.bbox),
+            }
+            for r in results
         ],
         "table_detections": [
-            {"rank": r.rank, "score": round(r.score, 4), "bbox": list(r.bbox)}
+            {
+                "rank": r.rank,
+                "wildcard": r.is_wildcard,
+                "score": round(r.score, 4),
+                "bbox": list(r.bbox),
+            }
             for r in table_results
         ],
     }
