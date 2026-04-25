@@ -22,3 +22,10 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+*.png
+*.PNG
+*.jpg
+*.JPG
+*.jpeg
+*.JPEG

@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""
+Realtime event stream for Guandan card recognition.
+
+It reuses the rank/wildcard recognizer and emits de-duplicated events:
+  - init_hand: one-time stable self hand capture
+  - play: a seat's table cards become stable and differ from last emitted
+  - clear: a seat's previously emitted table cards disappear stably
+
+Examples:
+  python realtime_card_events.py --jsonl events.jsonl
+  python realtime_card_events.py --frame-dir d:\\frames --jsonl events.jsonl
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import time
+from collections import Counter
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Dict, Iterable, List, Tuple
+
+import numpy as np
+from PIL import Image, ImageGrab
+
+from recognize_card_ranks import (
+    DetectResult,
+    detect_hand_ranks,
+    detect_table_ranks,
+    draw_debug,
+    ensure_templates,
+    load_templates,
+    mark_wildcards,
+)
+
+
+SEATS = ("left", "top", "right", "self")
+RANK_ORDER = {
+    "2": 2,
+    "3": 3,
+    "4": 4,
+    "5": 5,
+    "6": 6,
+    "7": 7,
+    "8": 8,
+    "9": 9,
+    "10": 10,
+    "J": 11,
+    "Q": 12,
+    "K": 13,
+    "A": 14,
+    "JOKER": 30,
+}
+
+
+@dataclass
+class CardItem:
+    rank: str
+    wildcard: bool
+
+
+@dataclass
+class Event:
+    ts: float
+    frame_id: int
+    type: str
+    player: str
+    cards: List[CardItem]
+    signature: str
+    confidence: float
+
+
+def card_sort_key(card: CardItem) -> Tuple[int, int, str]:
+    return (RANK_ORDER.get(card.rank, 99), 1 if card.wildcard else 0, card.rank)
+
+
+def cards_from_results(results: Iterable[DetectResult]) -> List[CardItem]:
+    cards = [CardItem(rank=r.rank, wildcard=r.is_wildcard) for r in results]
+    cards.sort(key=card_sort_key)
+    return cards
+
+
+def cards_signature(cards: List[CardItem]) -> str:
+    if not cards:
+        return ""
+    parts = [f"{c.rank}{'*' if c.wildcard else ''}" for c in cards]
+    return " ".join(parts)
+
+
+def mean_confidence(results: Iterable[DetectResult]) -> float:
+    values = [r.score for r in results]
+    return float(sum(values) / len(values)) if values else 0.0
+
+
+def detect_seat_for_table_card(bbox: Tuple[int, int, int, int], width: int, height: int) -> str:
+    x0, y0, x1, y1 = bbox
+    cx = (x0 + x1) / 2.0
+    cy = (y0 + y1) / 2.0
+
+    if cx < width * 0.30 and cy < height * 0.72:
+        return "left"
+    if cx > width * 0.70 and cy < height * 0.72:
+        return "right"
+    if cy < height * 0.42:
+        return "top"
+    if width * 0.30 <= cx <= width * 0.70 and cy < height * 0.72:
+        return "self"
+    return "unknown"
+
+
+def split_table_by_seat(results: List[DetectResult], width: int, height: int) -> Dict[str, List[DetectResult]]:
+    by_seat: Dict[str, List[DetectResult]] = {seat: [] for seat in SEATS}
+    for r in results:
+        seat = detect_seat_for_table_card(r.bbox, width, height)
+        if seat in by_seat:
+            by_seat[seat].append(r)
+    for seat in SEATS:
+        by_seat[seat].sort(key=lambda d: (d.bbox[0], d.bbox[1]))
+    return by_seat
+
+
+def grab_frame(bbox: Tuple[int, int, int, int] | None) -> np.ndarray:
+    if bbox is None:
+        img = ImageGrab.grab(all_screens=True)
+    else:
+        img = ImageGrab.grab(bbox=bbox, all_screens=True)
+    return np.array(img.convert("RGB"))
+
+
+class StableLatch:
+    def __init__(self, seats: Iterable[str], stable_frames: int) -> None:
+        self.stable_frames = max(1, stable_frames)
+        self.candidate_sig = {s: "" for s in seats}
+        self.candidate_cnt = {s: 0 for s in seats}
+        self.emitted_sig = {s: "" for s in seats}
+
+    def update(self, seat: str, signature: str) -> bool:
+        if signature == self.candidate_sig[seat]:
+            self.candidate_cnt[seat] += 1
+        else:
+            self.candidate_sig[seat] = signature
+            self.candidate_cnt[seat] = 1
+
+        return (
+            self.candidate_cnt[seat] >= self.stable_frames
+            and signature != self.emitted_sig[seat]
+        )
+
+    def mark_emitted(self, seat: str, signature: str) -> None:
+        self.emitted_sig[seat] = signature
+
+
+def emit_event(event: Event, jsonl_path: Path | None) -> None:
+    payload = {
+        "ts": event.ts,
+        "frame_id": event.frame_id,
+        "type": event.type,
+        "player": event.player,
+        "cards": [asdict(c) for c in event.cards],
+        "signature": event.signature,
+        "confidence": round(event.confidence, 4),
+    }
+    line = json.dumps(payload, ensure_ascii=False)
+    print(line, flush=True)
+    if jsonl_path is not None:
+        jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        with jsonl_path.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+
+def parse_bbox(text: str) -> Tuple[int, int, int, int]:
+    parts = [int(x.strip()) for x in text.split(",")]
+    if len(parts) != 4:
+        raise ValueError("--bbox format must be left,top,right,bottom")
+    l, t, r, b = parts
+    if not (r > l and b > t):
+        raise ValueError("--bbox must satisfy right>left and bottom>top")
+    return l, t, r, b
+
+
+def frame_paths_from_dir(frame_dir: Path) -> List[Path]:
+    patterns = ["*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp"]
+    paths: List[Path] = []
+    for p in patterns:
+        paths.extend(Path(x) for x in glob.glob(str(frame_dir / p)))
+    paths = sorted(paths)
+    return paths
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Realtime Guandan card events.")
+    p.add_argument("--templates", default="templates", help="Template directory.")
+    p.add_argument("--bootstrap-ref", default="card1.png", help="Bootstrap reference image.")
+    p.add_argument("--fps", type=float, default=2.0, help="Capture fps in screen mode.")
+    p.add_argument("--stable-frames", type=int, default=3, help="Frames required for stable event.")
+    p.add_argument("--min-init-hand", type=int, default=12, help="Minimum hand cards to emit init_hand.")
+    p.add_argument("--jsonl", default="events.jsonl", help="Append events to JSONL file. Use '-' to disable.")
+    p.add_argument("--bbox", default="", help="Optional capture bbox: left,top,right,bottom.")
+    p.add_argument("--frame-dir", default="", help="Offline mode: read frames from directory.")
+    p.add_argument(
+        "--save-frame-dir",
+        default="",
+        help="Optional directory to save raw frames used for recognition.",
+    )
+    p.add_argument(
+        "--save-debug-dir",
+        default="",
+        help="Optional directory to save debug frames with detection boxes.",
+    )
+    p.add_argument("--max-frames", type=int, default=0, help="Stop after N frames (0 means unlimited).")
+    return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    template_dir = Path(args.templates)
+    bootstrap_ref = Path(args.bootstrap_ref)
+    if not bootstrap_ref.exists() and not template_dir.exists():
+        raise FileNotFoundError(
+            f"Template dir and bootstrap ref both missing: {template_dir} / {bootstrap_ref}"
+        )
+
+    ensure_templates(template_dir, bootstrap_ref)
+    templates = load_templates(template_dir)
+    if not templates:
+        raise RuntimeError("No templates loaded.")
+
+    bbox = parse_bbox(args.bbox) if args.bbox else None
+    jsonl_path = None if args.jsonl == "-" else Path(args.jsonl)
+    save_frame_dir = Path(args.save_frame_dir) if args.save_frame_dir else None
+    save_debug_dir = Path(args.save_debug_dir) if args.save_debug_dir else None
+    if save_frame_dir is not None:
+        save_frame_dir.mkdir(parents=True, exist_ok=True)
+    if save_debug_dir is not None:
+        save_debug_dir.mkdir(parents=True, exist_ok=True)
+
+    hand_latch = StableLatch(["self"], args.stable_frames)
+    seat_latch = StableLatch(SEATS, args.stable_frames)
+    init_hand_done = False
+    frame_id = 0
+
+    frame_paths: List[Path] = []
+    offline_mode = bool(args.frame_dir)
+    if offline_mode:
+        frame_paths = frame_paths_from_dir(Path(args.frame_dir))
+        if not frame_paths:
+            raise FileNotFoundError(f"No frames found in {args.frame_dir}")
+
+    while True:
+        if args.max_frames > 0 and frame_id >= args.max_frames:
+            break
+
+        if offline_mode:
+            if frame_id >= len(frame_paths):
+                break
+            frame = np.array(Image.open(frame_paths[frame_id]).convert("RGB"))
+        else:
+            frame = grab_frame(bbox)
+        if save_frame_dir is not None:
+            Image.fromarray(frame).save(save_frame_dir / f"frame_{frame_id:06d}.png")
+
+        hand_results = mark_wildcards(frame, detect_hand_ranks(frame, templates), mode="hand")
+        table_results = mark_wildcards(frame, detect_table_ranks(frame, templates), mode="table")
+        if save_debug_dir is not None:
+            draw_debug(frame, [*hand_results, *table_results], save_debug_dir / f"frame_{frame_id:06d}.png")
+
+        hand_cards = cards_from_results(hand_results)
+        hand_sig = cards_signature(hand_cards)
+
+        if not init_hand_done and len(hand_cards) >= args.min_init_hand:
+            if hand_latch.update("self", hand_sig):
+                event = Event(
+                    ts=time.time(),
+                    frame_id=frame_id,
+                    type="init_hand",
+                    player="self",
+                    cards=hand_cards,
+                    signature=hand_sig,
+                    confidence=mean_confidence(hand_results),
+                )
+                emit_event(event, jsonl_path)
+                init_hand_done = True
+                hand_latch.mark_emitted("self", hand_sig)
+
+        by_seat = split_table_by_seat(table_results, frame.shape[1], frame.shape[0])
+        for seat in SEATS:
+            seat_cards = cards_from_results(by_seat[seat])
+            seat_sig = cards_signature(seat_cards)
+            if not seat_latch.update(seat, seat_sig):
+                continue
+
+            prev_sig = seat_latch.emitted_sig[seat]
+            if seat_sig == "":
+                if prev_sig != "":
+                    event = Event(
+                        ts=time.time(),
+                        frame_id=frame_id,
+                        type="clear",
+                        player=seat,
+                        cards=[],
+                        signature="",
+                        confidence=0.0,
+                    )
+                    emit_event(event, jsonl_path)
+                seat_latch.mark_emitted(seat, seat_sig)
+                continue
+
+            event = Event(
+                ts=time.time(),
+                frame_id=frame_id,
+                type="play",
+                player=seat,
+                cards=seat_cards,
+                signature=seat_sig,
+                confidence=mean_confidence(by_seat[seat]),
+            )
+            emit_event(event, jsonl_path)
+            seat_latch.mark_emitted(seat, seat_sig)
+
+        frame_id += 1
+        if not offline_mode:
+            time.sleep(max(0.0, 1.0 / max(0.1, args.fps)))
+
+
+if __name__ == "__main__":
+    main()
