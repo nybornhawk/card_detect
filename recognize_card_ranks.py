@@ -52,7 +52,7 @@ BOOTSTRAP_START_SEEDS = [
 BOOTSTRAP_BBOX_SEEDS = [
     ("3", 827, 240, 844, 268),
     ("3", 861, 240, 878, 268),
-    ("5", 894, 241, 911, 268),
+    ("3", 894, 241, 911, 268),
     ("5", 466, 273, 484, 301),
     ("6", 500, 273, 518, 301),
     ("9", 601, 273, 619, 301),
@@ -92,19 +92,48 @@ C5_START_SEEDS = [
     ("JOKER", 356, 513),
 ]
 
+# Extra Ace seeds from a clean replay frame where A was previously confused as 4.
+# bbox-seed is (rank, x0, y0, x1, y1) in REFERENCE_W/REFERENCE_H coordinates.
+REPLAY_FRAME14_BBOX_SEEDS = [
+    ("A", 599, 168, 624, 197),  # top seat: 10 J Q K A
+    ("A", 790, 240, 814, 269),  # right seat: A 2 3 4 5
+]
+
 # Ensure these ranks exist in templates.
-REQUIRED_RANKS = {"2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "JOKER"}
+REQUIRED_RANKS = {"2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A", "JOKER"}
 
 # For selected ranks, keep at least N template variants to improve robustness.
 MIN_TEMPLATE_TARGETS = {
     "2": 3,
     "3": 5,
     "4": 4,
+    "A": 2,
     "9": 2,
     "10": 2,
     "J": 2,
     "JOKER": 6,
 }
+
+# Trump indicator (top-left "我方/对方" number) crops in REFERENCE coordinates.
+# We classify this number and use it to gate wildcard ("红配牌") detection.
+TRUMP_BOX_LEFT = (73, 97, 104, 134)
+TRUMP_BOX_RIGHT = (130, 97, 161, 134)
+TRUMP_RANKS = {"2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"}
+
+# Seed templates for trump indicator OCR-like matching.
+# tuple: (rank, image_path, x0, y0, x1, y1), coordinates in REFERENCE_W/REFERENCE_H.
+TRUMP_BBOX_SEEDS: List[Tuple[str, str, int, int, int, int]] = [
+    ("5", "h3.png", *TRUMP_BOX_LEFT),
+    ("5", "h3.png", *TRUMP_BOX_RIGHT),
+    ("5", "d8.png", *TRUMP_BOX_LEFT),
+    ("5", "d8.png", *TRUMP_BOX_RIGHT),
+    ("6", "replay/raw/frame_000000.png", *TRUMP_BOX_LEFT),
+    ("6", "replay/raw/frame_000000.png", *TRUMP_BOX_RIGHT),
+    ("7", "h1.png", *TRUMP_BOX_LEFT),
+    ("7", "h1.png", *TRUMP_BOX_RIGHT),
+    ("9", "h2.png", *TRUMP_BOX_LEFT),
+    ("9", "h2.png", *TRUMP_BOX_RIGHT),
+]
 
 
 @dataclass
@@ -113,6 +142,29 @@ class DetectResult:
     score: float
     bbox: Tuple[int, int, int, int]
     is_wildcard: bool = False
+
+
+def refine_joker_rank(crop_rgb: np.ndarray) -> str:
+    """Split generic JOKER into color-specific ranks using ink color in rank window."""
+    if crop_rgb.size == 0:
+        return "BLACK_JOKER"
+    r = crop_rgb[:, :, 0]
+    g = crop_rgb[:, :, 1]
+    b = crop_rgb[:, :, 2]
+    nonwhite = (r < 220) | (g < 220) | (b < 220)
+    if not nonwhite.any():
+        return "BLACK_JOKER"
+
+    red_ink = (r > 120) & ((r - g) > 30) & ((r - b) > 30) & nonwhite
+    red_ratio = float(red_ink.sum() / nonwhite.sum())
+    return "RED_JOKER" if red_ratio >= 0.30 else "BLACK_JOKER"
+
+
+def normalize_rank_text(rank: str) -> str:
+    text = rank.strip().upper()
+    if text == "T":
+        return "10"
+    return text
 
 
 def load_rgb(path: Path) -> np.ndarray:
@@ -314,6 +366,13 @@ def ensure_templates(template_dir: Path, bootstrap_ref: Path) -> None:
         bbox_seeds=[],
         min_targets=MIN_TEMPLATE_TARGETS,
     )
+    append_templates_from_image(
+        reference_image=Path("replay/raw/frame_000014.png"),
+        template_dir=template_dir,
+        start_seeds=[],
+        bbox_seeds=REPLAY_FRAME14_BBOX_SEEDS,
+        min_targets=MIN_TEMPLATE_TARGETS,
+    )
 
     # If required ranks are still missing, we keep running, but this helps diagnose issues.
     counts = template_rank_counts(template_dir)
@@ -336,6 +395,165 @@ def load_templates(template_dir: Path) -> Dict[str, List[np.ndarray]]:
         mask = normalize_mask(mask)
         templates[rank].append(mask)
     return dict(templates)
+
+
+def extract_trump_digit_mask(crop_rgb: np.ndarray) -> np.ndarray | None:
+    if crop_rgb.size == 0:
+        return None
+    r = crop_rgb[:, :, 0]
+    g = crop_rgb[:, :, 1]
+    b = crop_rgb[:, :, 2]
+    mx = np.maximum.reduce([r, g, b])
+    mn = np.minimum.reduce([r, g, b])
+
+    dark = (mx < 180) & ((mx - mn) < 55)
+    not_white = mx < 245
+    red = (r > 115) & ((r - g) > 18) & ((r - b) > 18) & not_white
+    blue = (b > 95) & ((b - r) > 12) & ((b - g) > 8) & not_white
+    fg = dark | red | blue
+    fg = ndi.binary_opening(fg, structure=np.ones((2, 2)))
+    fg = ndi.binary_closing(fg, structure=np.ones((2, 2)))
+
+    labels, n = ndi.label(fg)
+    if n <= 0:
+        return None
+    objs = ndi.find_objects(labels)
+    best_id = 0
+    best_area = 0
+    for i, sl in enumerate(objs, start=1):
+        if sl is None:
+            continue
+        area = int((labels[sl] == i).sum())
+        if area > best_area:
+            best_area = area
+            best_id = i
+    if best_id == 0 or best_area < 30:
+        return None
+    if best_area > int(0.65 * fg.shape[0] * fg.shape[1]):
+        return None
+
+    keep = labels == best_id
+    ys, xs = np.where(keep)
+    if xs.size == 0:
+        return None
+    keep = keep[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]
+    return ensure_uint8_binary(keep)
+
+
+def append_trump_templates_from_image(
+    reference_image: Path,
+    template_dir: Path,
+    bbox_seeds: List[Tuple[str, int, int, int, int]],
+    min_targets: Dict[str, int] | None = None,
+) -> None:
+    if not reference_image.exists():
+        return
+    min_targets = min_targets or {}
+    img = load_rgb(reference_image)
+    h, w = img.shape[:2]
+    sx = w / REFERENCE_W
+    sy = h / REFERENCE_H
+
+    template_dir.mkdir(parents=True, exist_ok=True)
+    counts = template_rank_counts(template_dir)
+    for rank, x0_ref, y0_ref, x1_ref, y1_ref in bbox_seeds:
+        rank = normalize_rank_text(rank)
+        if rank not in TRUMP_RANKS:
+            continue
+        target = min_targets.get(rank, 1)
+        if counts.get(rank, 0) >= target:
+            continue
+        x0 = int(round(x0_ref * sx))
+        y0 = int(round(y0_ref * sy))
+        x1 = int(round(x1_ref * sx))
+        y1 = int(round(y1_ref * sy))
+        fg = extract_trump_digit_mask(img[y0:y1, x0:x1])
+        if fg is None:
+            continue
+        counts[rank] += 1
+        save_mask(template_dir / f"{rank}_{counts[rank]}.png", fg)
+
+
+def ensure_trump_templates(template_dir: Path) -> None:
+    template_dir.mkdir(parents=True, exist_ok=True)
+    grouped: Dict[str, List[Tuple[str, int, int, int, int]]] = defaultdict(list)
+    for rank, image_path, x0, y0, x1, y1 in TRUMP_BBOX_SEEDS:
+        grouped[image_path].append((rank, x0, y0, x1, y1))
+    min_targets = {"5": 3, "6": 2, "7": 2, "9": 2}
+    for image_path, seeds in grouped.items():
+        append_trump_templates_from_image(
+            reference_image=Path(image_path),
+            template_dir=template_dir,
+            bbox_seeds=seeds,
+            min_targets=min_targets,
+        )
+
+
+def load_trump_templates(template_dir: Path) -> Dict[str, List[np.ndarray]]:
+    templates: Dict[str, List[np.ndarray]] = defaultdict(list)
+    for p in sorted(template_dir.glob("*.png")):
+        rank = normalize_rank_text(p.stem.split("_", 1)[0])
+        if rank not in TRUMP_RANKS:
+            continue
+        arr = np.array(Image.open(p).convert("L"))
+        mask = normalize_mask(arr > 127)
+        templates[rank].append(mask)
+    return dict(templates)
+
+
+def classify_trump_digit(
+    crop_rgb: np.ndarray, trump_templates: Dict[str, List[np.ndarray]]
+) -> Tuple[str, float] | None:
+    fg = extract_trump_digit_mask(crop_rgb)
+    if fg is None:
+        return None
+    feat = normalize_mask(fg)
+
+    best_rank = ""
+    best_score = -1.0
+    for rank, tpl_list in trump_templates.items():
+        score = max(iou_score(feat, tpl) for tpl in tpl_list)
+        if score > best_score:
+            best_score = score
+            best_rank = rank
+    if best_rank == "":
+        return None
+    return best_rank, best_score
+
+
+def crop_ref_bbox(img: np.ndarray, bbox_ref: Tuple[int, int, int, int]) -> np.ndarray:
+    h, w = img.shape[:2]
+    sx = w / REFERENCE_W
+    sy = h / REFERENCE_H
+    x0 = int(round(bbox_ref[0] * sx))
+    y0 = int(round(bbox_ref[1] * sy))
+    x1 = int(round(bbox_ref[2] * sx))
+    y1 = int(round(bbox_ref[3] * sy))
+    x0 = max(0, min(w, x0))
+    x1 = max(0, min(w, x1))
+    y0 = max(0, min(h, y0))
+    y1 = max(0, min(h, y1))
+    return img[y0:y1, x0:x1]
+
+
+def detect_trump_rank(
+    img: np.ndarray, trump_templates: Dict[str, List[np.ndarray]], min_score: float = 0.52
+) -> Tuple[str | None, float]:
+    if not trump_templates:
+        return None, 0.0
+
+    left_pred = classify_trump_digit(crop_ref_bbox(img, TRUMP_BOX_LEFT), trump_templates)
+    right_pred = classify_trump_digit(crop_ref_bbox(img, TRUMP_BOX_RIGHT), trump_templates)
+    if left_pred is None or right_pred is None:
+        return None, 0.0
+    l_rank, l_score = left_pred
+    r_rank, r_score = right_pred
+    if l_rank != r_rank:
+        return None, 0.0
+    conf = float((l_score + r_score) / 2.0)
+    if conf < min_score:
+        return None, 0.0
+    return l_rank, conf
 
 
 def find_hand_card_edges(img: np.ndarray) -> Tuple[np.ndarray, int, int, List[int]]:
@@ -441,6 +659,8 @@ def classify_rank(
             best_rank = rank
     if best_rank == "":
         return None
+    if best_rank == "JOKER":
+        best_rank = refine_joker_rank(crop_rgb)
     return best_rank, best_score
 
 
@@ -510,18 +730,23 @@ def wildcard_probe_window(
     return wx0, wy0, wx1, wy1
 
 
-def mark_wildcards(img: np.ndarray, results: List[DetectResult], mode: str) -> List[DetectResult]:
+def mark_wildcards(
+    img: np.ndarray, results: List[DetectResult], mode: str, trump_rank: str | None = None
+) -> List[DetectResult]:
     h, w = img.shape[:2]
     out: List[DetectResult] = []
+    trump_rank_norm = normalize_rank_text(trump_rank) if trump_rank else None
     for item in results:
         wx0, wy0, wx1, wy1 = wildcard_probe_window(item.bbox, w, h, mode)
         crop = img[wy0:wy1, wx0:wx1]
         count, frac = yellow_heart_score(crop)
         white_frac = white_card_fraction(crop)
+        item_rank = normalize_rank_text(item.rank)
+        is_trump_rank = trump_rank_norm is not None and item_rank == trump_rank_norm
         if mode == "hand":
-            is_wildcard = count >= 80 and frac >= 0.045 and white_frac >= 0.22
+            is_wildcard = is_trump_rank and count >= 80 and frac >= 0.045 and white_frac >= 0.22
         else:
-            is_wildcard = count >= 80 and frac >= 0.045 and white_frac >= 0.15
+            is_wildcard = is_trump_rank and count >= 80 and frac >= 0.045 and white_frac >= 0.15
         out.append(
             DetectResult(
                 rank=item.rank,
@@ -606,7 +831,7 @@ def smooth_column_predictions(results: List[DetectResult]) -> List[DetectResult]
     out: List[DetectResult] = []
     for _, items in grouped.items():
         items.sort(key=lambda x: x.bbox[1])
-        ranks = [x.rank for x in items if x.rank != "JOKER"]
+        ranks = [x.rank for x in items if x.rank not in {"JOKER", "BLACK_JOKER", "RED_JOKER"}]
         mode_rank = ""
         mode_count = 0
         if len(ranks) >= 3:
@@ -710,6 +935,22 @@ def parse_args() -> argparse.Namespace:
         default="card1.png",
         help="Reference image used only when templates are missing.",
     )
+    parser.add_argument(
+        "--trump-rank",
+        default="",
+        help="Optional trump rank override: 2-10,J,Q,K,A.",
+    )
+    parser.add_argument(
+        "--trump-templates",
+        default="trump_templates",
+        help="Template directory for top-left trump indicator OCR.",
+    )
+    parser.add_argument(
+        "--trump-min-score",
+        type=float,
+        default=0.52,
+        help="Min confidence for automatic trump indicator recognition.",
+    )
     parser.add_argument("--debug-out", default="", help="Optional output path for debug visualization.")
     return parser.parse_args()
 
@@ -719,6 +960,7 @@ def main() -> None:
     image_path = Path(args.image)
     template_dir = Path(args.templates)
     bootstrap_ref = Path(args.bootstrap_ref)
+    trump_template_dir = Path(args.trump_templates)
 
     if not image_path.exists():
         raise FileNotFoundError(f"Image not found: {image_path}")
@@ -734,8 +976,21 @@ def main() -> None:
         raise RuntimeError("No templates loaded. Check template directory.")
 
     img = load_rgb(image_path)
-    results = mark_wildcards(img, detect_hand_ranks(img, templates), mode="hand")
-    table_results = mark_wildcards(img, detect_table_ranks(img, templates), mode="table")
+    trump_rank = normalize_rank_text(args.trump_rank) if args.trump_rank else None
+    trump_confidence = 1.0 if trump_rank else 0.0
+    if trump_rank is not None and trump_rank not in TRUMP_RANKS:
+        raise ValueError(f"--trump-rank must be one of {sorted(TRUMP_RANKS)}")
+    if trump_rank is None:
+        ensure_trump_templates(trump_template_dir)
+        trump_templates = load_trump_templates(trump_template_dir)
+        trump_rank, trump_confidence = detect_trump_rank(
+            img, trump_templates, min_score=args.trump_min_score
+        )
+
+    results = mark_wildcards(img, detect_hand_ranks(img, templates), mode="hand", trump_rank=trump_rank)
+    table_results = mark_wildcards(
+        img, detect_table_ranks(img, templates), mode="table", trump_rank=trump_rank
+    )
 
     hand_ranks = [r.rank for r in results]
     table_ranks = [r.rank for r in table_results]
@@ -749,6 +1004,8 @@ def main() -> None:
         "detected_count": len(results) + len(table_results),
         "hand_detected_count": len(results),
         "table_detected_count": len(table_results),
+        "trump_rank": trump_rank,
+        "trump_confidence": round(trump_confidence, 4),
         "wildcard_count": wildcard_count,
         "hand_ranks": hand_ranks,
         "table_ranks": table_ranks,

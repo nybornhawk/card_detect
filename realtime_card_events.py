@@ -28,12 +28,17 @@ from PIL import Image, ImageGrab
 
 from recognize_card_ranks import (
     DetectResult,
+    TRUMP_RANKS,
     detect_hand_ranks,
+    detect_trump_rank,
     detect_table_ranks,
     draw_debug,
+    ensure_trump_templates,
     ensure_templates,
     load_templates,
+    load_trump_templates,
     mark_wildcards,
+    normalize_rank_text,
 )
 
 
@@ -52,6 +57,8 @@ RANK_ORDER = {
     "Q": 12,
     "K": 13,
     "A": 14,
+    "BLACK_JOKER": 29,
+    "RED_JOKER": 30,
     "JOKER": 30,
 }
 
@@ -71,6 +78,7 @@ class Event:
     cards: List[CardItem]
     signature: str
     confidence: float
+    trump_rank: str = ""
 
 
 def card_sort_key(card: CardItem) -> Tuple[int, int, str]:
@@ -162,6 +170,7 @@ def emit_event(event: Event, jsonl_path: Path | None) -> None:
         "cards": [asdict(c) for c in event.cards],
         "signature": event.signature,
         "confidence": round(event.confidence, 4),
+        "trump_rank": event.trump_rank,
     }
     line = json.dumps(payload, ensure_ascii=False)
     print(line, flush=True)
@@ -193,7 +202,21 @@ def frame_paths_from_dir(frame_dir: Path) -> List[Path]:
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Realtime Guandan card events.")
     p.add_argument("--templates", default="templates", help="Template directory.")
+    p.add_argument("--trump-templates", default="trump_templates", help="Trump indicator template directory.")
     p.add_argument("--bootstrap-ref", default="card1.png", help="Bootstrap reference image.")
+    p.add_argument("--trump-rank", default="", help="Optional trump rank override: 2-10,J,Q,K,A.")
+    p.add_argument(
+        "--trump-min-score",
+        type=float,
+        default=0.52,
+        help="Min confidence for automatic trump-rank recognition.",
+    )
+    p.add_argument(
+        "--trump-stable-frames",
+        type=int,
+        default=2,
+        help="Frames required before accepting detected trump rank.",
+    )
     p.add_argument("--fps", type=float, default=2.0, help="Capture fps in screen mode.")
     p.add_argument("--stable-frames", type=int, default=3, help="Frames required for stable event.")
     p.add_argument("--min-init-hand", type=int, default=12, help="Minimum hand cards to emit init_hand.")
@@ -227,6 +250,25 @@ def main() -> None:
     templates = load_templates(template_dir)
     if not templates:
         raise RuntimeError("No templates loaded.")
+    trump_template_dir = Path(args.trump_templates)
+    trump_templates: Dict[str, List[np.ndarray]] = {}
+    trump_rank = normalize_rank_text(args.trump_rank) if args.trump_rank else None
+    if trump_rank is not None and trump_rank not in TRUMP_RANKS:
+        raise ValueError(f"--trump-rank must be one of {sorted(TRUMP_RANKS)}")
+    if trump_rank is None:
+        ensure_trump_templates(trump_template_dir)
+        trump_templates = load_trump_templates(trump_template_dir)
+        if not trump_templates:
+            print(
+                json.dumps(
+                    {
+                        "warning": "missing_trump_templates",
+                        "message": "Wildcard detection requires trump rank; use --trump-rank to override.",
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
 
     bbox = parse_bbox(args.bbox) if args.bbox else None
     jsonl_path = None if args.jsonl == "-" else Path(args.jsonl)
@@ -239,6 +281,8 @@ def main() -> None:
 
     hand_latch = StableLatch(["self"], args.stable_frames)
     seat_latch = StableLatch(SEATS, args.stable_frames)
+    trump_candidate = trump_rank or ""
+    trump_candidate_cnt = 0
     init_hand_done = False
     frame_id = 0
 
@@ -262,8 +306,28 @@ def main() -> None:
         if save_frame_dir is not None:
             Image.fromarray(frame).save(save_frame_dir / f"frame_{frame_id:06d}.png")
 
-        hand_results = mark_wildcards(frame, detect_hand_ranks(frame, templates), mode="hand")
-        table_results = mark_wildcards(frame, detect_table_ranks(frame, templates), mode="table")
+        if args.trump_rank == "" and trump_templates:
+            detected_rank, _ = detect_trump_rank(
+                frame, trump_templates, min_score=args.trump_min_score
+            )
+            if detected_rank:
+                if detected_rank == trump_candidate:
+                    trump_candidate_cnt += 1
+                else:
+                    trump_candidate = detected_rank
+                    trump_candidate_cnt = 1
+                if (
+                    trump_candidate_cnt >= max(1, args.trump_stable_frames)
+                    and detected_rank != trump_rank
+                ):
+                    trump_rank = detected_rank
+
+        hand_results = mark_wildcards(
+            frame, detect_hand_ranks(frame, templates), mode="hand", trump_rank=trump_rank
+        )
+        table_results = mark_wildcards(
+            frame, detect_table_ranks(frame, templates), mode="table", trump_rank=trump_rank
+        )
         if save_debug_dir is not None:
             draw_debug(frame, [*hand_results, *table_results], save_debug_dir / f"frame_{frame_id:06d}.png")
 
@@ -280,6 +344,7 @@ def main() -> None:
                     cards=hand_cards,
                     signature=hand_sig,
                     confidence=mean_confidence(hand_results),
+                    trump_rank=trump_rank or "",
                 )
                 emit_event(event, jsonl_path)
                 init_hand_done = True
@@ -303,6 +368,7 @@ def main() -> None:
                         cards=[],
                         signature="",
                         confidence=0.0,
+                        trump_rank=trump_rank or "",
                     )
                     emit_event(event, jsonl_path)
                 seat_latch.mark_emitted(seat, seat_sig)
@@ -316,6 +382,7 @@ def main() -> None:
                 cards=seat_cards,
                 signature=seat_sig,
                 confidence=mean_confidence(by_seat[seat]),
+                trump_rank=trump_rank or "",
             )
             emit_event(event, jsonl_path)
             seat_latch.mark_emitted(seat, seat_sig)
