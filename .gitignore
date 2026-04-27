@@ -23,9 +23,11 @@ dist-ssr
 *.sln
 *.sw?
 
-*.png
-*.PNG
 *.jpg
 *.JPG
 *.jpeg
 *.JPEG
+
+/*.png
+/replay/**/*.png
+/tmp_seq/**/*.png

@@ -119,21 +119,7 @@ MIN_TEMPLATE_TARGETS = {
 TRUMP_BOX_LEFT = (73, 97, 104, 134)
 TRUMP_BOX_RIGHT = (130, 97, 161, 134)
 TRUMP_RANKS = {"2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"}
-
-# Seed templates for trump indicator OCR-like matching.
-# tuple: (rank, image_path, x0, y0, x1, y1), coordinates in REFERENCE_W/REFERENCE_H.
-TRUMP_BBOX_SEEDS: List[Tuple[str, str, int, int, int, int]] = [
-    ("5", "h3.png", *TRUMP_BOX_LEFT),
-    ("5", "h3.png", *TRUMP_BOX_RIGHT),
-    ("5", "d8.png", *TRUMP_BOX_LEFT),
-    ("5", "d8.png", *TRUMP_BOX_RIGHT),
-    ("6", "replay/raw/frame_000000.png", *TRUMP_BOX_LEFT),
-    ("6", "replay/raw/frame_000000.png", *TRUMP_BOX_RIGHT),
-    ("7", "h1.png", *TRUMP_BOX_LEFT),
-    ("7", "h1.png", *TRUMP_BOX_RIGHT),
-    ("9", "h2.png", *TRUMP_BOX_LEFT),
-    ("9", "h2.png", *TRUMP_BOX_RIGHT),
-]
+DEFAULT_TRUMP_TEMPLATE_DIR = "trump_rank_templates"
 
 
 @dataclass
@@ -440,53 +426,8 @@ def extract_trump_digit_mask(crop_rgb: np.ndarray) -> np.ndarray | None:
     return ensure_uint8_binary(keep)
 
 
-def append_trump_templates_from_image(
-    reference_image: Path,
-    template_dir: Path,
-    bbox_seeds: List[Tuple[str, int, int, int, int]],
-    min_targets: Dict[str, int] | None = None,
-) -> None:
-    if not reference_image.exists():
-        return
-    min_targets = min_targets or {}
-    img = load_rgb(reference_image)
-    h, w = img.shape[:2]
-    sx = w / REFERENCE_W
-    sy = h / REFERENCE_H
-
-    template_dir.mkdir(parents=True, exist_ok=True)
-    counts = template_rank_counts(template_dir)
-    for rank, x0_ref, y0_ref, x1_ref, y1_ref in bbox_seeds:
-        rank = normalize_rank_text(rank)
-        if rank not in TRUMP_RANKS:
-            continue
-        target = min_targets.get(rank, 1)
-        if counts.get(rank, 0) >= target:
-            continue
-        x0 = int(round(x0_ref * sx))
-        y0 = int(round(y0_ref * sy))
-        x1 = int(round(x1_ref * sx))
-        y1 = int(round(y1_ref * sy))
-        fg = extract_trump_digit_mask(img[y0:y1, x0:x1])
-        if fg is None:
-            continue
-        counts[rank] += 1
-        save_mask(template_dir / f"{rank}_{counts[rank]}.png", fg)
-
-
 def ensure_trump_templates(template_dir: Path) -> None:
     template_dir.mkdir(parents=True, exist_ok=True)
-    grouped: Dict[str, List[Tuple[str, int, int, int, int]]] = defaultdict(list)
-    for rank, image_path, x0, y0, x1, y1 in TRUMP_BBOX_SEEDS:
-        grouped[image_path].append((rank, x0, y0, x1, y1))
-    min_targets = {"5": 3, "6": 2, "7": 2, "9": 2}
-    for image_path, seeds in grouped.items():
-        append_trump_templates_from_image(
-            reference_image=Path(image_path),
-            template_dir=template_dir,
-            bbox_seeds=seeds,
-            min_targets=min_targets,
-        )
 
 
 def load_trump_templates(template_dir: Path) -> Dict[str, List[np.ndarray]]:
@@ -537,7 +478,7 @@ def crop_ref_bbox(img: np.ndarray, bbox_ref: Tuple[int, int, int, int]) -> np.nd
 
 
 def detect_trump_rank(
-    img: np.ndarray, trump_templates: Dict[str, List[np.ndarray]], min_score: float = 0.52
+    img: np.ndarray, trump_templates: Dict[str, List[np.ndarray]], min_score: float = 0.75
 ) -> Tuple[str | None, float]:
     if not trump_templates:
         return None, 0.0
@@ -942,13 +883,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--trump-templates",
-        default="trump_templates",
-        help="Template directory for top-left trump indicator OCR.",
+        default=DEFAULT_TRUMP_TEMPLATE_DIR,
+        help="Template directory for top-left trump indicator OCR (pre-cropped templates).",
     )
     parser.add_argument(
         "--trump-min-score",
         type=float,
-        default=0.52,
+        default=0.75,
         help="Min confidence for automatic trump indicator recognition.",
     )
     parser.add_argument("--debug-out", default="", help="Optional output path for debug visualization.")

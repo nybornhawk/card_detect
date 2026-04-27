@@ -27,6 +27,7 @@ import numpy as np
 from PIL import Image, ImageGrab
 
 from recognize_card_ranks import (
+    DEFAULT_TRUMP_TEMPLATE_DIR,
     DetectResult,
     TRUMP_RANKS,
     detect_hand_ranks,
@@ -202,14 +203,24 @@ def frame_paths_from_dir(frame_dir: Path) -> List[Path]:
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Realtime Guandan card events.")
     p.add_argument("--templates", default="templates", help="Template directory.")
-    p.add_argument("--trump-templates", default="trump_templates", help="Trump indicator template directory.")
+    p.add_argument(
+        "--trump-templates",
+        default=DEFAULT_TRUMP_TEMPLATE_DIR,
+        help="Trump indicator template directory (pre-cropped templates).",
+    )
     p.add_argument("--bootstrap-ref", default="card1.png", help="Bootstrap reference image.")
     p.add_argument("--trump-rank", default="", help="Optional trump rank override: 2-10,J,Q,K,A.")
     p.add_argument(
         "--trump-min-score",
         type=float,
-        default=0.52,
+        default=0.75,
         help="Min confidence for automatic trump-rank recognition.",
+    )
+    p.add_argument(
+        "--trump-detect-delay-sec",
+        type=float,
+        default=6.0,
+        help="Delay seconds before reading top-left trump indicator (avoid opening animation noise).",
     )
     p.add_argument(
         "--trump-stable-frames",
@@ -283,6 +294,7 @@ def main() -> None:
     seat_latch = StableLatch(SEATS, args.stable_frames)
     trump_candidate = trump_rank or ""
     trump_candidate_cnt = 0
+    trump_delay_frames = int(round(max(0.0, args.trump_detect_delay_sec) * max(0.1, args.fps)))
     init_hand_done = False
     frame_id = 0
 
@@ -306,7 +318,12 @@ def main() -> None:
         if save_frame_dir is not None:
             Image.fromarray(frame).save(save_frame_dir / f"frame_{frame_id:06d}.png")
 
-        if args.trump_rank == "" and trump_templates:
+        if (
+            args.trump_rank == ""
+            and trump_templates
+            and trump_rank is None
+            and frame_id >= trump_delay_frames
+        ):
             detected_rank, _ = detect_trump_rank(
                 frame, trump_templates, min_score=args.trump_min_score
             )
