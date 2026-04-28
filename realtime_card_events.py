@@ -74,6 +74,8 @@ class CardItem:
 class Event:
     ts: float
     frame_id: int
+    event_id: int
+    frame_event_idx: int
     type: str
     player: str
     cards: List[CardItem]
@@ -337,6 +339,8 @@ def emit_event(event: Event, jsonl_path: Path | None) -> None:
     payload = {
         "ts": event.ts,
         "frame_id": event.frame_id,
+        "event_id": event.event_id,
+        "frame_event_idx": event.frame_event_idx,
         "type": event.type,
         "player": event.player,
         "cards": [asdict(c) for c in event.cards],
@@ -470,6 +474,7 @@ def main() -> None:
     trump_delay_frames = int(round(max(0.0, args.trump_detect_delay_sec) * max(0.1, args.fps)))
     init_hand_done = False
     frame_id = 0
+    event_id = 0
 
     frame_paths: List[Path] = []
     offline_mode = bool(args.frame_dir)
@@ -479,6 +484,16 @@ def main() -> None:
             raise FileNotFoundError(f"No frames found in {args.frame_dir}")
 
     while True:
+        frame_event_idx = 0
+
+        def emit_with_ids(event: Event) -> None:
+            nonlocal event_id, frame_event_idx
+            event_id += 1
+            frame_event_idx += 1
+            event.event_id = event_id
+            event.frame_event_idx = frame_event_idx
+            emit_event(event, jsonl_path)
+
         if args.max_frames > 0 and frame_id >= args.max_frames:
             break
 
@@ -529,6 +544,8 @@ def main() -> None:
                 event = Event(
                     ts=time.time(),
                     frame_id=frame_id,
+                    event_id=0,
+                    frame_event_idx=0,
                     type="init_hand",
                     player="self",
                     cards=hand_cards,
@@ -536,7 +553,7 @@ def main() -> None:
                     confidence=mean_confidence(hand_results),
                     trump_rank=trump_rank or "",
                 )
-                emit_event(event, jsonl_path)
+                emit_with_ids(event)
                 init_hand_done = True
                 hand_latch.mark_emitted("self", hand_sig)
 
@@ -562,6 +579,8 @@ def main() -> None:
                     event = Event(
                         ts=time.time(),
                         frame_id=frame_id,
+                        event_id=0,
+                        frame_event_idx=0,
                         type="clear",
                         player=seat,
                         cards=[],
@@ -569,7 +588,7 @@ def main() -> None:
                         confidence=0.0,
                         trump_rank=trump_rank or "",
                     )
-                    emit_event(event, jsonl_path)
+                    emit_with_ids(event)
                 seat_peak_cards[seat] = []
                 seat_peak_conf[seat] = 0.0
                 seat_latch.mark_emitted(seat, seat_sig)
@@ -578,6 +597,8 @@ def main() -> None:
             event = Event(
                 ts=time.time(),
                 frame_id=frame_id,
+                event_id=0,
+                frame_event_idx=0,
                 type="play",
                 player=seat,
                 cards=seat_cards,
@@ -585,7 +606,7 @@ def main() -> None:
                 confidence=seat_conf,
                 trump_rank=trump_rank or "",
             )
-            emit_event(event, jsonl_path)
+            emit_with_ids(event)
             seat_latch.mark_emitted(seat, seat_sig)
 
         frame_id += 1
