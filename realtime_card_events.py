@@ -109,11 +109,12 @@ def detect_seat_for_table_card(bbox: Tuple[int, int, int, int], width: int, heig
     cx = (x0 + x1) / 2.0
     cy = (y0 + y1) / 2.0
 
+    top_y_max = height * 0.34
     if cx < width * 0.30 and cy < height * 0.72:
         return "left"
     if cx > width * 0.70 and cy < height * 0.72:
         return "right"
-    if cy < height * 0.42:
+    if cy < top_y_max:
         return "top"
     if width * 0.30 <= cx <= width * 0.70 and cy < height * 0.72:
         return "self"
@@ -126,6 +127,19 @@ def split_table_by_seat(results: List[DetectResult], width: int, height: int) ->
         seat = detect_seat_for_table_card(r.bbox, width, height)
         if seat in by_seat:
             by_seat[seat].append(r)
+
+    # Any table play for a seat should stay on a single horizontal row.
+    # Drop low outliers that often come from suit/level marks near the cards.
+    row_band = max(24, int(round(height * 0.05)))
+    for seat in SEATS:
+        items = by_seat[seat]
+        if len(items) < 2:
+            continue
+        min_y = min(d.bbox[1] for d in items)
+        filtered = [d for d in items if d.bbox[1] <= min_y + row_band]
+        if filtered:
+            by_seat[seat] = filtered
+
     for seat in SEATS:
         by_seat[seat].sort(key=lambda d: (d.bbox[0], d.bbox[1]))
     return by_seat

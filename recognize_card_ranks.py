@@ -593,16 +593,43 @@ def classify_rank(
 
     best_rank = ""
     best_score = -1.0
+    joker_score = -1.0
     for rank, tpl_list in templates.items():
         score = max(iou_score(feat, tpl) for tpl in tpl_list)
+        if rank == "JOKER":
+            joker_score = score
         if score > best_score:
             best_score = score
             best_rank = rank
     if best_rank == "":
         return None
+
+    # Table joker text can be mistaken as '3'. If the glyph is very tall/narrow
+    # and JOKER score is close, prefer JOKER then refine by color.
+    glyph_aspect = float(fg.shape[0] / max(1, fg.shape[1]))
+    if (
+        best_rank != "JOKER"
+        and joker_score >= 0.42
+        and (best_score - joker_score) <= 0.05
+        and glyph_aspect >= 2.05
+    ):
+        best_rank = "JOKER"
+        best_score = joker_score
+
     if best_rank == "JOKER":
         best_rank = refine_joker_rank(crop_rgb)
     return best_rank, best_score
+
+
+def joker_template_score(crop_rgb: np.ndarray, templates: Dict[str, List[np.ndarray]]) -> float:
+    tpl_list = templates.get("JOKER", [])
+    if not tpl_list:
+        return 0.0
+    fg = extract_foreground_mask(crop_rgb)
+    if fg is None:
+        return 0.0
+    feat = normalize_mask(fg)
+    return float(max(iou_score(feat, tpl) for tpl in tpl_list))
 
 
 def build_text_mask_near_cards(img: np.ndarray) -> np.ndarray:
@@ -714,37 +741,230 @@ def detect_table_ranks(
     min_bh = max(16, scaled(24, w))
     max_bh = max(min_bh + 1, scaled(38, w))
     min_area = max(60, scaled(80, w))
+    joker_tall_min_bw = max(10, scaled(10, w))
+    joker_tall_max_bw = max(joker_tall_min_bw + 1, scaled(22, w))
+    joker_tall_min_bh = max(48, scaled(58, w))
+    joker_tall_max_bh = max(joker_tall_min_bh + 1, scaled(95, w))
 
     y_min = int(h * 0.12)
     y_max = int(h * 0.46)
     x_min = int(w * 0.08)
     x_max = int(w * 0.92)
 
+    components: List[Tuple[int, int, int, int, int, int, int, int]] = []
     for i in range(1, n + 1):
         sl = objects[i - 1]
         if sl is None:
             continue
         y0, y1 = sl[0].start, sl[0].stop
         x0, x1 = sl[1].start, sl[1].stop
+        if y0 < y_min or y0 > y_max or x0 < x_min or x1 > x_max:
+            continue
         bw = x1 - x0
         bh = y1 - y0
         area = int((labels[sl] == i).sum())
+        components.append((i, x0, y0, x1, y1, bw, bh, area))
+
+    consumed_component_ids: set[int] = set()
+
+    # Some side-seat vertical JOKER texts are split into several connected components
+    # (e.g. only lower "ER" survives as one fragment and gets misread as Q/6).
+    # Merge narrow stacked fragments first, then classify once as a whole joker glyph.
+    frag_max_bw = max(20, scaled(20, w))
+    frag_max_bh = max(40, scaled(42, w))
+    cluster_x_tol = max(3, scaled(5, w))
+    cluster_y_span = max(45, scaled(85, w))
+    merge_min_bw = max(10, scaled(10, w))
+    merge_max_bw = max(18, scaled(18, w))
+    merge_min_bh = max(60, scaled(60, w))
+    merge_max_bh = max(100, scaled(105, w))
+    side_mid_left = int(w * 0.30)
+    side_mid_right = int(w * 0.70)
+    merged_candidates: List[Tuple[DetectResult, set[int]]] = []
+
+    for cid, x0, y0, x1, y1, bw, bh, area in components:
+        if bw < 3 or bw > frag_max_bw or bh < 6 or bh > frag_max_bh or area < 8:
+            continue
+        cx = (x0 + x1) / 2.0
+        members: List[Tuple[int, int, int, int, int, int, int, int]] = []
+        for did, dx0, dy0, dx1, dy1, dbw, dbh, darea in components:
+            if dbw > frag_max_bw or dbh > frag_max_bh or darea < 8:
+                continue
+            dcx = (dx0 + dx1) / 2.0
+            if abs(dcx - cx) > cluster_x_tol:
+                continue
+            if dy1 < y0 - cluster_y_span or dy0 > y1 + cluster_y_span:
+                continue
+            members.append((did, dx0, dy0, dx1, dy1, dbw, dbh, darea))
+
+        if len(members) < 4:
+            continue
+
+        ux0 = min(m[1] for m in members)
+        uy0 = min(m[2] for m in members)
+        ux1 = max(m[3] for m in members)
+        uy1 = max(m[4] for m in members)
+        ubw = ux1 - ux0
+        ubh = uy1 - uy0
+        if ubw < merge_min_bw or ubw > merge_max_bw or ubh < merge_min_bh or ubh > merge_max_bh:
+            continue
+        if ux0 > side_mid_left and ux1 < side_mid_right:
+            continue
+
+        pad = max(1, scaled(1, w))
+        xx0 = max(0, ux0 - pad)
+        yy0 = max(0, uy0 - pad)
+        xx1 = min(w, ux1 + pad)
+        yy1 = min(h, uy1 + pad)
+        crop = img[yy0:yy1, xx0:xx1]
+        joker_score = joker_template_score(crop, templates)
+        if joker_score < 0.44:
+            continue
+
+        ctx_x1 = min(w, xx1 + scaled(26, w))
+        ctx_y1 = min(h, yy1 + scaled(38, w))
+        ctx_white = white_card_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
+        if ctx_white < 0.30:
+            continue
+
+        rank = refine_joker_rank(crop)
+        member_ids = {m[0] for m in members}
+        merged_candidates.append(
+            (
+                DetectResult(rank=rank, score=joker_score, bbox=(xx0, yy0, xx1, yy1)),
+                member_ids,
+            )
+        )
+
+    merged_kept: List[DetectResult] = []
+    for candidate, member_ids in sorted(merged_candidates, key=lambda x: x[0].score, reverse=True):
+        cx = (candidate.bbox[0] + candidate.bbox[2]) / 2
+        cy = (candidate.bbox[1] + candidate.bbox[3]) / 2
+        if any(
+            abs(cx - (r.bbox[0] + r.bbox[2]) / 2) < scaled(8, w)
+            and abs(cy - (r.bbox[1] + r.bbox[3]) / 2) < scaled(14, w)
+            for r in merged_kept
+        ):
+            continue
+        merged_kept.append(candidate)
+        consumed_component_ids.update(member_ids)
+        out.append(candidate)
+
+    # Handle short-lived center overlays that merge two self-seat ranks into one wide blob
+    # (e.g. "6 6" under a banner). Split by column projection and classify each slice.
+    split_source_ids: set[int] = set()
+    synthetic_components: List[Tuple[int, int, int, int, int, int, int, int]] = []
+    synthetic_id = -1
+    split_bw_max = max(120, scaled(140, w))
+    split_bh_min = max(22, scaled(24, w))
+    split_bh_max = max(44, scaled(52, w))
+    split_y_min = int(h * 0.34)
+    split_y_max = int(h * 0.50)
+    split_x_min = int(w * 0.32)
+    split_x_max = int(w * 0.68)
+    seg_min_w = max(10, min_bw - scaled(2, w))
+    seg_max_w = max_bw + scaled(4, w)
+    seg_min_area = max(80, int(min_area * 0.42))
+    for i, x0, y0, x1, y1, bw, bh, area in components:
+        cx = (x0 + x1) / 2.0
+        if not (bw > max_bw and bw <= split_bw_max):
+            continue
+        if not (split_bh_min <= bh <= split_bh_max):
+            continue
+        if not (split_y_min <= y0 <= split_y_max):
+            continue
+        if not (split_x_min <= cx <= split_x_max):
+            continue
+
+        comp_mask = labels[y0:y1, x0:x1] == i
+        col_score = comp_mask.sum(axis=0)
+        if col_score.size == 0:
+            continue
+        peak = int(col_score.max())
+        if peak < 8:
+            continue
+        col_thr = max(6, int(round(peak * 0.34)))
+        segments: List[Tuple[int, int]] = []
+        in_seg = False
+        seg_start = 0
+        for xx, val in enumerate(col_score):
+            if val >= col_thr and not in_seg:
+                seg_start = xx
+                in_seg = True
+            elif in_seg and val < col_thr:
+                if xx - seg_start >= seg_min_w:
+                    segments.append((seg_start, xx))
+                in_seg = False
+        if in_seg and len(col_score) - seg_start >= seg_min_w:
+            segments.append((seg_start, len(col_score)))
+
+        seg_count = 0
+        for sx0, sx1 in segments:
+            sw = sx1 - sx0
+            if sw < seg_min_w or sw > seg_max_w:
+                continue
+            seg_area = int(comp_mask[:, sx0:sx1].sum())
+            if seg_area < seg_min_area:
+                continue
+            synthetic_components.append(
+                (synthetic_id, x0 + sx0, y0, x0 + sx1, y1, sw, bh, seg_area)
+            )
+            synthetic_id -= 1
+            seg_count += 1
+        if seg_count >= 2:
+            split_source_ids.add(i)
+
+    components_for_classify = [c for c in components if c[0] not in split_source_ids]
+    components_for_classify.extend(synthetic_components)
+
+    for i, x0, y0, x1, y1, bw, bh, area in components_for_classify:
+        if i in consumed_component_ids:
+            continue
+        is_tall_joker_shape = (
+            joker_tall_min_bw <= bw <= joker_tall_max_bw and joker_tall_min_bh <= bh <= joker_tall_max_bh
+        )
         if bw < min_bw or bw > max_bw or bh < min_bh or bh > max_bh or area < min_area:
-            continue
-        if y0 < y_min or y0 > y_max or x0 < x_min or x1 > x_max:
-            continue
+            if not is_tall_joker_shape:
+                continue
 
         pad = max(1, scaled(1, w))
         xx0 = max(0, x0 - pad)
         yy0 = max(0, y0 - pad)
         xx1 = min(w, x1 + pad)
         yy1 = min(h, y1 + pad)
+
+        if is_tall_joker_shape:
+            crop = img[yy0:yy1, xx0:xx1]
+            joker_score = joker_template_score(crop, templates)
+            if joker_score < 0.42:
+                continue
+
+            # Keep tall vertical JOKER rank text on table cards.
+            ctx_x1 = min(w, xx1 + scaled(26, w))
+            ctx_y1 = min(h, yy1 + scaled(38, w))
+            ctx_white = white_card_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
+            if ctx_white < 0.30:
+                continue
+
+            rank = refine_joker_rank(crop)
+            out.append(DetectResult(rank=rank, score=joker_score, bbox=(xx0, yy0, xx1, yy1)))
+            continue
+
         pred = classify_rank(img[yy0:yy1, xx0:xx1], templates)
         if pred is None:
             continue
         rank, score = pred
         if score < min_score:
             continue
+
+        # Rank text on a real table card should be accompanied by enough white card background
+        # to its right/bottom. This removes false hits on center UI texts/countdown badges.
+        ctx_x1 = min(w, xx1 + scaled(28, w))
+        ctx_y1 = min(h, yy1 + scaled(40, w))
+        ctx_white = white_card_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
+        if ctx_white < 0.45:
+            continue
+
         out.append(DetectResult(rank=rank, score=score, bbox=(xx0, yy0, xx1, yy1)))
 
     # De-duplicate near identical hits
