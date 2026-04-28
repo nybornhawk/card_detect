@@ -693,6 +693,110 @@ def white_card_fraction(crop_rgb: np.ndarray) -> float:
     return float(white.mean()) if white.size else 0.0
 
 
+def suppress_thin_horizontal_bridges(mask: np.ndarray) -> np.ndarray:
+    """
+    Break thin horizontal bridges on oversized components.
+
+    These bridges are typically introduced by UI overlays (e.g. play button),
+    causing one rank glyph to merge into a very wide connected component.
+    """
+    out = ensure_uint8_binary(mask).astype(bool)
+    if out.sum() == 0:
+        return ensure_uint8_binary(out)
+
+    h, w = out.shape
+    labels, n = ndi.label(out)
+    if n == 0:
+        return ensure_uint8_binary(out)
+    objects = ndi.find_objects(labels)
+
+    min_wide_bw = max(42, scaled(48, w))
+    min_h = max(18, scaled(20, w))
+    max_h = max(82, scaled(92, w))
+
+    for i in range(1, n + 1):
+        obj = objects[i - 1]
+        if obj is None:
+            continue
+        y0, y1 = obj[0].start, obj[0].stop
+        x0, x1 = obj[1].start, obj[1].stop
+        bw = x1 - x0
+        bh = y1 - y0
+        if bw < min_wide_bw or bh < min_h or bh > max_h:
+            continue
+
+        comp = labels[y0:y1, x0:x1] == i
+        if comp.sum() == 0:
+            continue
+
+        row_fill = comp.sum(axis=1).astype(np.float32) / max(1, bw)
+        top_band_end = max(1, int(round(bh * 0.30)))
+        bot_band_start = min(bh - 1, int(round(bh * 0.70)))
+
+        bridge_rows: List[int] = []
+        for yy in range(0, top_band_end):
+            if row_fill[yy] >= 0.92:
+                bridge_rows.append(yy)
+        for yy in range(bot_band_start, bh):
+            if row_fill[yy] >= 0.92:
+                bridge_rows.append(yy)
+
+        if not bridge_rows:
+            continue
+
+        bridge_rows = sorted(set(bridge_rows))
+        runs: List[Tuple[int, int]] = []
+        run_start = bridge_rows[0]
+        run_prev = bridge_rows[0]
+        for rr in bridge_rows[1:]:
+            if rr == run_prev + 1:
+                run_prev = rr
+                continue
+            runs.append((run_start, run_prev))
+            run_start = rr
+            run_prev = rr
+        runs.append((run_start, run_prev))
+
+        # Remove only very thin runs; keep legitimate thick glyph strokes.
+        for rs, re in runs:
+            if (re - rs + 1) <= 2:
+                out[y0 + rs : y0 + re + 1, x0:x1] = False
+
+    return ensure_uint8_binary(out)
+
+
+def table_context_ok(
+    img: np.ndarray,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    score: float,
+    strict_min_white: float,
+) -> bool:
+    h, w = img.shape[:2]
+    ctx_x1 = min(w, x1 + scaled(28, w))
+    ctx_y1 = min(h, y1 + scaled(40, w))
+    ctx_white_full = white_card_fraction(img[y0:ctx_y1, x0:ctx_x1])
+    if ctx_white_full >= strict_min_white:
+        return True
+
+    cx = (x0 + x1) / 2.0
+    is_side_lane = cx <= int(w * 0.32) or cx >= int(w * 0.68)
+    is_lower_row = y0 >= int(h * 0.30)
+    if not (is_side_lane and is_lower_row):
+        return False
+
+    # Side-seat lower rows are commonly affected by "play" button overlap below rank text.
+    # Re-evaluate without bottom extension (only rank-height rows + right context).
+    ctx_white_top = white_card_fraction(img[y0:y1, x0:ctx_x1])
+    if score >= 0.88 and ctx_white_top >= 0.48:
+        return True
+    if score >= 0.82 and ctx_white_top >= 0.52:
+        return True
+    return False
+
+
 def wildcard_probe_window(
     bbox: Tuple[int, int, int, int], img_w: int, img_h: int, mode: str
 ) -> Tuple[int, int, int, int]:
@@ -745,6 +849,7 @@ def detect_table_ranks(
 ) -> List[DetectResult]:
     h, w = img.shape[:2]
     text = build_text_mask_near_cards(img)
+    text = suppress_thin_horizontal_bridges(text)
 
     labels, n = ndi.label(text)
     objects = ndi.find_objects(labels)
@@ -1137,10 +1242,7 @@ def detect_table_ranks(
 
         # Rank text on a real table card should be accompanied by enough white card background
         # to its right/bottom. This removes false hits on center UI texts/countdown badges.
-        ctx_x1 = min(w, xx1 + scaled(28, w))
-        ctx_y1 = min(h, yy1 + scaled(40, w))
-        ctx_white = white_card_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
-        if ctx_white < 0.45:
+        if not table_context_ok(img, xx0, yy0, xx1, yy1, score, strict_min_white=0.45):
             continue
 
         out.append(DetectResult(rank=rank, score=score, bbox=(xx0, yy0, xx1, yy1)))
@@ -1227,10 +1329,9 @@ def detect_table_ranks(
             if rank in {"JOKER", "BLACK_JOKER", "RED_JOKER"} or score < wide_blob_min_score:
                 continue
 
-            ctx_x1 = min(w, xx1 + scaled(28, w))
-            ctx_y1 = min(h, yy1 + scaled(40, w))
-            ctx_white = white_card_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
-            if ctx_white < wide_blob_min_white:
+            if not table_context_ok(
+                img, xx0, yy0, xx1, yy1, score, strict_min_white=wide_blob_min_white
+            ):
                 continue
 
             cand = DetectResult(rank=rank, score=score, bbox=(xx0, yy0, xx1, yy1))

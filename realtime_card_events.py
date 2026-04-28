@@ -20,6 +20,7 @@ import json
 import time
 from collections import Counter
 from dataclasses import asdict, dataclass
+from itertools import product
 from pathlib import Path
 from typing import Dict, Iterable, List, Tuple
 
@@ -62,6 +63,24 @@ RANK_ORDER = {
     "RED_JOKER": 30,
     "JOKER": 30,
 }
+NON_JOKER_RANKS = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"]
+JOKER_RANKS = {"BLACK_JOKER", "RED_JOKER", "JOKER"}
+SEQ_ORDERS = [
+    ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"],
+    ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"],
+]
+PATTERN_PRIORITY = {
+    "single": 10,
+    "pair": 20,
+    "triplet": 30,
+    "triplet_with_pair": 40,
+    "straight5": 50,
+    "triple_pairs": 60,
+    "steel_plate": 70,
+    "bomb": 80,
+    "tianwang_bomb": 90,
+}
+PATTERN_TARGET_CACHE: Dict[int, List[Tuple[str, Dict[str, int]]]] = {}
 
 
 @dataclass
@@ -237,6 +256,210 @@ def repair_singleton_rank_outlier(results: List[DetectResult]) -> List[DetectRes
     return patched
 
 
+def build_pattern_targets(card_count: int) -> List[Tuple[str, Dict[str, int]]]:
+    cached = PATTERN_TARGET_CACHE.get(card_count)
+    if cached is not None:
+        return cached
+
+    targets: List[Tuple[str, Dict[str, int]]] = []
+    if card_count == 1:
+        for r in [*NON_JOKER_RANKS, "BLACK_JOKER", "RED_JOKER"]:
+            targets.append(("single", {r: 1}))
+    elif card_count == 2:
+        for r in [*NON_JOKER_RANKS, "BLACK_JOKER", "RED_JOKER"]:
+            targets.append(("pair", {r: 2}))
+    elif card_count == 3:
+        for r in [*NON_JOKER_RANKS, "BLACK_JOKER", "RED_JOKER"]:
+            targets.append(("triplet", {r: 3}))
+    elif card_count == 5:
+        # three with pair
+        for trip in [*NON_JOKER_RANKS, "BLACK_JOKER", "RED_JOKER"]:
+            for pair in [*NON_JOKER_RANKS, "BLACK_JOKER", "RED_JOKER"]:
+                if pair == trip:
+                    continue
+                targets.append(("triplet_with_pair", {trip: 3, pair: 2}))
+        # straight of exactly 5, with A usable as low/high
+        seen = set()
+        for order in SEQ_ORDERS:
+            for i in range(0, len(order) - 5 + 1):
+                seq = tuple(order[i : i + 5])
+                if seq in seen:
+                    continue
+                seen.add(seq)
+                targets.append(("straight5", {r: 1 for r in seq}))
+    elif card_count == 6:
+        # three consecutive pairs
+        seen_pairs = set()
+        for order in SEQ_ORDERS:
+            for i in range(0, len(order) - 3 + 1):
+                seq = tuple(order[i : i + 3])
+                if seq in seen_pairs:
+                    continue
+                seen_pairs.add(seq)
+                targets.append(("triple_pairs", {seq[0]: 2, seq[1]: 2, seq[2]: 2}))
+        # steel plate: two consecutive triplets
+        seen_trip = set()
+        for order in SEQ_ORDERS:
+            for i in range(0, len(order) - 2 + 1):
+                seq = tuple(order[i : i + 2])
+                if seq in seen_trip:
+                    continue
+                seen_trip.add(seq)
+                targets.append(("steel_plate", {seq[0]: 3, seq[1]: 3}))
+
+    # bomb: four or more same rank
+    if card_count >= 4:
+        for r in NON_JOKER_RANKS:
+            targets.append(("bomb", {r: card_count}))
+
+    PATTERN_TARGET_CACHE[card_count] = targets
+    return targets
+
+
+def match_target_with_wildcards(
+    fixed_counts: Counter, wildcard_count: int, target: Dict[str, int], card_count: int
+) -> bool:
+    if sum(target.values()) != card_count:
+        return False
+
+    # Non-wildcard jokers cannot be substituted by wildcard hearts.
+    for r in JOKER_RANKS:
+        if fixed_counts.get(r, 0) != target.get(r, 0):
+            return False
+
+    # Fixed non-joker cards must not exceed target.
+    for r, c in fixed_counts.items():
+        if r in JOKER_RANKS:
+            continue
+        if c > target.get(r, 0):
+            return False
+
+    needed = 0
+    for r, t in target.items():
+        if r in JOKER_RANKS:
+            continue
+        needed += max(0, t - fixed_counts.get(r, 0))
+    return needed == wildcard_count
+
+
+def best_pattern_match(
+    fixed_counts: Counter, wildcard_count: int, card_count: int
+) -> Tuple[str, Dict[str, int]] | None:
+    # Tianwang bomb: 4 jokers.
+    joker_total = (
+        fixed_counts.get("BLACK_JOKER", 0)
+        + fixed_counts.get("RED_JOKER", 0)
+        + fixed_counts.get("JOKER", 0)
+    )
+    nonjoker_total = sum(c for r, c in fixed_counts.items() if r not in JOKER_RANKS)
+    if card_count == 4 and wildcard_count == 0 and nonjoker_total == 0 and joker_total == 4:
+        return ("tianwang_bomb", {"BLACK_JOKER": fixed_counts.get("BLACK_JOKER", 0), "RED_JOKER": fixed_counts.get("RED_JOKER", 0), "JOKER": fixed_counts.get("JOKER", 0)})
+
+    best_name = ""
+    best_target: Dict[str, int] = {}
+    best_priority = -1
+    best_support = -1
+    for name, target in build_pattern_targets(card_count):
+        if not match_target_with_wildcards(fixed_counts, wildcard_count, target, card_count):
+            continue
+        priority = PATTERN_PRIORITY.get(name, 0)
+        support = sum(min(fixed_counts.get(r, 0), c) for r, c in target.items())
+        if priority > best_priority or (priority == best_priority and support > best_support):
+            best_priority = priority
+            best_support = support
+            best_name = name
+            best_target = target
+    if best_name == "":
+        return None
+    return best_name, best_target
+
+
+def repair_low_confidence_by_pattern(
+    results: List[DetectResult], low_conf_threshold: float = 0.80, max_adjustable: int = 3
+) -> List[DetectResult]:
+    if len(results) <= 1:
+        return results
+
+    avg_conf = mean_confidence(results)
+    wildcard_count = sum(1 for r in results if r.is_wildcard)
+    card_count = len(results)
+
+    original_ranks = [r.rank for r in results]
+    fixed_counts = Counter(r.rank for r in results if not r.is_wildcard)
+    baseline = best_pattern_match(fixed_counts, wildcard_count, card_count)
+    if baseline is not None:
+        # Already forms a valid supported pattern.
+        # For high-confidence groups, keep as-is.
+        if avg_conf >= low_conf_threshold:
+            return results
+
+    adjustable_idx = [i for i, r in enumerate(results) if (not r.is_wildcard and r.score < low_conf_threshold)]
+    if not adjustable_idx or len(adjustable_idx) > max_adjustable:
+        return results
+
+    rank_pool = [*NON_JOKER_RANKS, "BLACK_JOKER", "RED_JOKER"]
+    per_idx_candidates: List[List[str]] = []
+    for i in adjustable_idx:
+        # Keep original rank first to reduce unnecessary rewrites.
+        seen = {original_ranks[i]}
+        candidates = [original_ranks[i]]
+        for r in rank_pool:
+            if r in seen:
+                continue
+            seen.add(r)
+            candidates.append(r)
+        per_idx_candidates.append(candidates)
+
+    best_ranks: List[str] | None = None
+    best_penalty = float("inf")
+    best_priority = -1
+
+    for assign in product(*per_idx_candidates):
+        ranks = list(original_ranks)
+        for idx, rr in zip(adjustable_idx, assign):
+            ranks[idx] = rr
+
+        assign_counts = Counter(ranks[i] for i, r in enumerate(results) if not r.is_wildcard)
+        matched = best_pattern_match(assign_counts, wildcard_count, card_count)
+        if matched is None:
+            continue
+        pat_name, _ = matched
+        priority = PATTERN_PRIORITY.get(pat_name, 0)
+
+        penalty = 0.0
+        changed = 0
+        for idx in adjustable_idx:
+            if ranks[idx] != original_ranks[idx]:
+                changed += 1
+                penalty += results[idx].score
+        if changed == 0:
+            continue
+
+        if penalty < best_penalty or (abs(penalty - best_penalty) <= 1e-9 and priority > best_priority):
+            best_penalty = penalty
+            best_priority = priority
+            best_ranks = ranks
+
+    if best_ranks is None:
+        return results
+
+    patched: List[DetectResult] = []
+    for i, r in enumerate(results):
+        new_rank = best_ranks[i]
+        if new_rank == r.rank:
+            patched.append(r)
+            continue
+        patched.append(
+            DetectResult(
+                rank=new_rank,
+                score=r.score,
+                bbox=r.bbox,
+                is_wildcard=r.is_wildcard,
+            )
+        )
+    return patched
+
+
 def uniform_cards_token(cards: List[CardItem]) -> str:
     """Return token when all cards have identical rank/wildcard marker."""
     if not cards:
@@ -335,7 +558,15 @@ class StableLatch:
         self.emitted_sig[seat] = signature
 
 
-def emit_event(event: Event, jsonl_path: Path | None) -> None:
+def append_line(path: Path | None, line: str) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def emit_event(event: Event, jsonl_path: Path | None, detail_log_path: Path | None) -> None:
     payload = {
         "ts": event.ts,
         "frame_id": event.frame_id,
@@ -349,11 +580,12 @@ def emit_event(event: Event, jsonl_path: Path | None) -> None:
         "trump_rank": event.trump_rank,
     }
     line = json.dumps(payload, ensure_ascii=False)
-    print(line, flush=True)
-    if jsonl_path is not None:
-        jsonl_path.parent.mkdir(parents=True, exist_ok=True)
-        with jsonl_path.open("a", encoding="utf-8") as f:
-            f.write(line + "\n")
+    append_line(detail_log_path, line)
+    append_line(jsonl_path, line)
+
+    # Console stays concise: only init_hand/play, and only player/signature.
+    if event.type in {"init_hand", "play"}:
+        print(f"{event.player}\t{event.signature}", flush=True)
 
 
 def parse_bbox(text: str) -> Tuple[int, int, int, int]:
@@ -407,6 +639,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--stable-frames", type=int, default=3, help="Frames required for stable event.")
     p.add_argument("--min-init-hand", type=int, default=12, help="Minimum hand cards to emit init_hand.")
     p.add_argument("--jsonl", default="events.jsonl", help="Append events to JSONL file. Use '-' to disable.")
+    p.add_argument(
+        "--detail-log",
+        default="detail_log.txt",
+        help="Detailed event log filename/path. Use '-' to disable.",
+    )
     p.add_argument("--bbox", default="", help="Optional capture bbox: left,top,right,bottom.")
     p.add_argument("--frame-dir", default="", help="Offline mode: read frames from directory.")
     p.add_argument(
@@ -437,6 +674,17 @@ def main() -> None:
     if not templates:
         raise RuntimeError("No templates loaded.")
     trump_template_dir = Path(args.trump_templates)
+    jsonl_path = None if args.jsonl == "-" else Path(args.jsonl)
+    save_frame_dir = Path(args.save_frame_dir) if args.save_frame_dir else None
+    save_debug_dir = Path(args.save_debug_dir) if args.save_debug_dir else None
+    detail_log_path: Path | None = None
+    if args.detail_log != "-":
+        detail_log_name = Path(args.detail_log)
+        if detail_log_name.is_absolute() or detail_log_name.parent != Path("."):
+            detail_log_path = detail_log_name
+        else:
+            detail_dir = save_debug_dir or save_frame_dir or (jsonl_path.parent if jsonl_path else Path("."))
+            detail_log_path = detail_dir / detail_log_name.name
     trump_templates: Dict[str, List[np.ndarray]] = {}
     trump_rank = normalize_rank_text(args.trump_rank) if args.trump_rank else None
     if trump_rank is not None and trump_rank not in TRUMP_RANKS:
@@ -445,7 +693,8 @@ def main() -> None:
         ensure_trump_templates(trump_template_dir)
         trump_templates = load_trump_templates(trump_template_dir)
         if not trump_templates:
-            print(
+            append_line(
+                detail_log_path,
                 json.dumps(
                     {
                         "warning": "missing_trump_templates",
@@ -453,17 +702,15 @@ def main() -> None:
                     },
                     ensure_ascii=False,
                 ),
-                flush=True,
             )
 
     bbox = parse_bbox(args.bbox) if args.bbox else None
-    jsonl_path = None if args.jsonl == "-" else Path(args.jsonl)
-    save_frame_dir = Path(args.save_frame_dir) if args.save_frame_dir else None
-    save_debug_dir = Path(args.save_debug_dir) if args.save_debug_dir else None
     if save_frame_dir is not None:
         save_frame_dir.mkdir(parents=True, exist_ok=True)
     if save_debug_dir is not None:
         save_debug_dir.mkdir(parents=True, exist_ok=True)
+    if detail_log_path is not None:
+        detail_log_path.parent.mkdir(parents=True, exist_ok=True)
 
     hand_latch = StableLatch(["self"], args.stable_frames)
     seat_latch = StableLatch(SEATS, args.stable_frames)
@@ -492,7 +739,7 @@ def main() -> None:
             frame_event_idx += 1
             event.event_id = event_id
             event.frame_event_idx = frame_event_idx
-            emit_event(event, jsonl_path)
+            emit_event(event, jsonl_path, detail_log_path)
 
         if args.max_frames > 0 and frame_id >= args.max_frames:
             break
@@ -560,6 +807,7 @@ def main() -> None:
         by_seat = split_table_by_seat(table_results, frame.shape[1], frame.shape[0])
         for seat in SEATS:
             seat_results = repair_singleton_rank_outlier(by_seat[seat])
+            seat_results = repair_low_confidence_by_pattern(seat_results)
             seat_cards = cards_from_results(seat_results)
             seat_conf = mean_confidence(seat_results)
             seat_cards, seat_conf = stabilize_same_rank_count_dropout(
