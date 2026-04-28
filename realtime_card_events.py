@@ -121,12 +121,59 @@ def detect_seat_for_table_card(bbox: Tuple[int, int, int, int], width: int, heig
     return "unknown"
 
 
+def repair_singleton_row_split(by_seat: Dict[str, List[DetectResult]], height: int) -> None:
+    """Fix one-card seat split on the same row caused by hard seat boundaries."""
+    all_items: List[Tuple[str, DetectResult]] = []
+    for seat in SEATS:
+        all_items.extend((seat, d) for d in by_seat[seat])
+    if len(all_items) < 4:
+        return
+
+    row_band = max(20, int(round(height * 0.045)))
+    all_items.sort(key=lambda sd: (sd[1].bbox[1], sd[1].bbox[0]))
+
+    rows: List[List[Tuple[str, DetectResult]]] = []
+    row_anchor_y: List[int] = []
+    for seat, item in all_items:
+        y0 = item.bbox[1]
+        if not rows or y0 - row_anchor_y[-1] > row_band:
+            rows.append([(seat, item)])
+            row_anchor_y.append(y0)
+            continue
+        rows[-1].append((seat, item))
+        if y0 < row_anchor_y[-1]:
+            row_anchor_y[-1] = y0
+
+    for row in rows:
+        if len(row) < 4:
+            continue
+        counts = Counter(seat for seat, _ in row)
+        if len(counts) != 2:
+            continue
+        major_seat, major_count = counts.most_common(1)[0]
+        minor_seat, minor_count = min(counts.items(), key=lambda kv: kv[1])
+        if minor_count != 1 or major_count < 3:
+            continue
+
+        ordered = sorted(row, key=lambda sd: sd[1].bbox[0])
+        edge_match = ordered[0][0] == minor_seat or ordered[-1][0] == minor_seat
+        if not edge_match:
+            continue
+
+        # The minority seat has only one edge card in this row; merge it into majority seat.
+        reassign_item = next(item for seat, item in ordered if seat == minor_seat)
+        by_seat[minor_seat].remove(reassign_item)
+        by_seat[major_seat].append(reassign_item)
+
+
 def split_table_by_seat(results: List[DetectResult], width: int, height: int) -> Dict[str, List[DetectResult]]:
     by_seat: Dict[str, List[DetectResult]] = {seat: [] for seat in SEATS}
     for r in results:
         seat = detect_seat_for_table_card(r.bbox, width, height)
         if seat in by_seat:
             by_seat[seat].append(r)
+
+    repair_singleton_row_split(by_seat, height)
 
     # Any table play for a seat should stay on a single horizontal row.
     # Drop low outliers that often come from suit/level marks near the cards.
@@ -143,6 +190,116 @@ def split_table_by_seat(results: List[DetectResult], width: int, height: int) ->
     for seat in SEATS:
         by_seat[seat].sort(key=lambda d: (d.bbox[0], d.bbox[1]))
     return by_seat
+
+
+def repair_singleton_rank_outlier(results: List[DetectResult]) -> List[DetectResult]:
+    """Fix one low-confidence outlier rank inside a mostly uniform play group."""
+    if len(results) < 4:
+        return results
+    if any(r.is_wildcard for r in results):
+        # Red wildcard can legally represent other ranks; don't rewrite mixed groups.
+        return results
+
+    counts = Counter(r.rank for r in results)
+    if len(counts) != 2:
+        return results
+    major_rank, major_count = counts.most_common(1)[0]
+    minor_rank, minor_count = min(counts.items(), key=lambda kv: kv[1])
+    if major_count < 3 or minor_count != 1:
+        return results
+
+    major_scores = [r.score for r in results if r.rank == major_rank]
+    minor_items = [r for r in results if r.rank == minor_rank]
+    if not major_scores or len(minor_items) != 1:
+        return results
+    major_avg = float(sum(major_scores) / len(major_scores))
+    minor_item = minor_items[0]
+
+    # Require a clear confidence gap to avoid rewriting legitimate mixed combos.
+    if major_avg < 0.80 or minor_item.score >= major_avg - 0.12:
+        return results
+
+    patched: List[DetectResult] = []
+    for r in results:
+        if r is minor_item:
+            patched.append(
+                DetectResult(
+                    rank=major_rank,
+                    score=r.score,
+                    bbox=r.bbox,
+                    is_wildcard=r.is_wildcard,
+                )
+            )
+        else:
+            patched.append(r)
+    return patched
+
+
+def uniform_cards_token(cards: List[CardItem]) -> str:
+    """Return token when all cards have identical rank/wildcard marker."""
+    if not cards:
+        return ""
+    first = cards[0]
+    token = f"{first.rank}{'*' if first.wildcard else ''}"
+    for c in cards[1:]:
+        if c.rank != first.rank or c.wildcard != first.wildcard:
+            return ""
+    return token
+
+
+def stabilize_same_rank_count_dropout(
+    seat: str,
+    cards: List[CardItem],
+    confidence: float,
+    peak_cards_by_seat: Dict[str, List[CardItem]],
+    peak_conf_by_seat: Dict[str, float],
+) -> Tuple[List[CardItem], float]:
+    """
+    Stabilize transient one-card drops under UI occlusion (e.g. 3333 -> 333).
+
+    For a seat's ongoing single-rank table play, keep the peak count if current
+    frame is short by exactly one card; this avoids emitting a smaller combo.
+    """
+    if not cards:
+        peak_cards_by_seat[seat] = []
+        peak_conf_by_seat[seat] = 0.0
+        return cards, confidence
+
+    token = uniform_cards_token(cards)
+    if token == "":
+        peak_cards_by_seat[seat] = list(cards)
+        peak_conf_by_seat[seat] = confidence
+        return cards, confidence
+
+    peak_cards = peak_cards_by_seat.get(seat, [])
+    peak_token = uniform_cards_token(peak_cards)
+    peak_conf = peak_conf_by_seat.get(seat, 0.0)
+
+    if peak_token != token:
+        peak_cards_by_seat[seat] = list(cards)
+        peak_conf_by_seat[seat] = confidence
+        return cards, confidence
+
+    if len(cards) > len(peak_cards):
+        peak_cards_by_seat[seat] = list(cards)
+        peak_conf_by_seat[seat] = confidence
+        return cards, confidence
+
+    if len(cards) == len(peak_cards):
+        if confidence >= peak_conf:
+            peak_cards_by_seat[seat] = list(cards)
+            peak_conf_by_seat[seat] = confidence
+        return cards, confidence
+
+    # One-card drop on an otherwise same-rank combo: use peak count snapshot.
+    if len(peak_cards) >= 4 and len(cards) + 1 == len(peak_cards):
+        return list(peak_cards), peak_conf
+
+    # Large drop likely means a new observation state; sync peak to current.
+    if len(cards) + 1 < len(peak_cards):
+        peak_cards_by_seat[seat] = list(cards)
+        peak_conf_by_seat[seat] = confidence
+    return cards, confidence
 
 
 def grab_frame(bbox: Tuple[int, int, int, int] | None) -> np.ndarray:
@@ -306,6 +463,8 @@ def main() -> None:
 
     hand_latch = StableLatch(["self"], args.stable_frames)
     seat_latch = StableLatch(SEATS, args.stable_frames)
+    seat_peak_cards: Dict[str, List[CardItem]] = {s: [] for s in SEATS}
+    seat_peak_conf: Dict[str, float] = {s: 0.0 for s in SEATS}
     trump_candidate = trump_rank or ""
     trump_candidate_cnt = 0
     trump_delay_frames = int(round(max(0.0, args.trump_detect_delay_sec) * max(0.1, args.fps)))
@@ -383,7 +542,16 @@ def main() -> None:
 
         by_seat = split_table_by_seat(table_results, frame.shape[1], frame.shape[0])
         for seat in SEATS:
-            seat_cards = cards_from_results(by_seat[seat])
+            seat_results = repair_singleton_rank_outlier(by_seat[seat])
+            seat_cards = cards_from_results(seat_results)
+            seat_conf = mean_confidence(seat_results)
+            seat_cards, seat_conf = stabilize_same_rank_count_dropout(
+                seat,
+                seat_cards,
+                seat_conf,
+                seat_peak_cards,
+                seat_peak_conf,
+            )
             seat_sig = cards_signature(seat_cards)
             if not seat_latch.update(seat, seat_sig):
                 continue
@@ -402,6 +570,8 @@ def main() -> None:
                         trump_rank=trump_rank or "",
                     )
                     emit_event(event, jsonl_path)
+                seat_peak_cards[seat] = []
+                seat_peak_conf[seat] = 0.0
                 seat_latch.mark_emitted(seat, seat_sig)
                 continue
 
@@ -412,7 +582,7 @@ def main() -> None:
                 player=seat,
                 cards=seat_cards,
                 signature=seat_sig,
-                confidence=mean_confidence(by_seat[seat]),
+                confidence=seat_conf,
                 trump_rank=trump_rank or "",
             )
             emit_event(event, jsonl_path)

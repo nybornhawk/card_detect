@@ -604,7 +604,7 @@ def classify_rank(
     if best_rank == "":
         return None
 
-    # Table joker text can be mistaken as '3'. If the glyph is very tall/narrow
+    # Table joker text can be mistaken as number ranks. If the glyph is very tall/narrow
     # and JOKER score is close, prefer JOKER then refine by color.
     glyph_aspect = float(fg.shape[0] / max(1, fg.shape[1]))
     if (
@@ -615,6 +615,20 @@ def classify_rank(
     ):
         best_rank = "JOKER"
         best_score = joker_score
+
+    # Fallback for tiny/partially occluded small-joker glyphs:
+    # they may produce low confidence and be misread as "2/8/K".
+    # Only trigger under weak-score conditions to avoid overriding normal ranks.
+    if (
+        best_rank != "JOKER"
+        and best_score < 0.56
+        and joker_score >= 0.30
+        and (best_score - joker_score) <= 0.18
+        and glyph_aspect >= 1.85
+        and fg.shape[1] <= 16
+        and fg.shape[0] >= 24
+    ):
+        best_rank = "JOKER"
 
     if best_rank == "JOKER":
         best_rank = refine_joker_rank(crop_rgb)
@@ -850,6 +864,170 @@ def detect_table_ranks(
         consumed_component_ids.update(member_ids)
         out.append(candidate)
 
+    # In some frames, a side-seat joker may merge with neighboring pixels into
+    # one oversized component and get filtered out by normal size limits.
+    # Try splitting such blobs by column projection and recover a tall joker slice.
+    oversized_side_min_bw = max(50, scaled(44, w))
+    oversized_side_max_bw = max(oversized_side_min_bw + 1, scaled(90, w))
+    oversized_side_min_bh = max(62, scaled(56, w))
+    oversized_side_max_bh = max(oversized_side_min_bh + 1, scaled(110, w))
+    oversized_side_y_min = int(h * 0.18)
+    oversized_side_y_max = int(h * 0.55)
+    oversized_side_x_left = int(w * 0.27)
+    oversized_side_x_right = int(w * 0.73)
+    oversized_seg_min_w = max(10, scaled(9, w))
+    oversized_seg_max_w = max(22, scaled(23, w))
+    for cid, x0, y0, x1, y1, bw, bh, area in components:
+        if cid in consumed_component_ids:
+            continue
+        cx = (x0 + x1) / 2.0
+        if not (oversized_side_min_bw <= bw <= oversized_side_max_bw):
+            continue
+        if not (oversized_side_min_bh <= bh <= oversized_side_max_bh):
+            continue
+        if not (oversized_side_y_min <= y0 <= oversized_side_y_max):
+            continue
+        if not (cx <= oversized_side_x_left or cx >= oversized_side_x_right):
+            continue
+
+        comp_mask = labels[y0:y1, x0:x1] == cid
+        col_score = comp_mask.sum(axis=0)
+        if col_score.size == 0:
+            continue
+        peak = int(col_score.max())
+        if peak < 10:
+            continue
+        col_thr = max(10, int(round(peak * 0.20)))
+        segments: List[Tuple[int, int]] = []
+        in_seg = False
+        seg_start = 0
+        for xx, val in enumerate(col_score):
+            if val >= col_thr and not in_seg:
+                seg_start = xx
+                in_seg = True
+            elif in_seg and val < col_thr:
+                if xx - seg_start >= oversized_seg_min_w:
+                    segments.append((seg_start, xx))
+                in_seg = False
+        if in_seg and len(col_score) - seg_start >= oversized_seg_min_w:
+            segments.append((seg_start, len(col_score)))
+
+        best_candidate: DetectResult | None = None
+        best_score = -1.0
+        for sx0, sx1 in segments:
+            sw = sx1 - sx0
+            if sw < oversized_seg_min_w or sw > oversized_seg_max_w:
+                continue
+            pad = max(1, scaled(1, w))
+            xx0 = max(0, x0 + sx0 - pad)
+            xx1 = min(w, x0 + sx1 + pad)
+            yy0 = max(0, y0 - pad)
+            yy1 = min(h, y1 + pad)
+            crop = img[yy0:yy1, xx0:xx1]
+            joker_score = joker_template_score(crop, templates)
+            if joker_score < 0.62:
+                continue
+
+            ctx_x1 = min(w, xx1 + scaled(26, w))
+            ctx_y1 = min(h, yy1 + scaled(38, w))
+            ctx_white = white_card_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
+            if ctx_white < 0.22:
+                continue
+
+            rank = refine_joker_rank(crop)
+            if joker_score > best_score:
+                best_score = joker_score
+                best_candidate = DetectResult(rank=rank, score=joker_score, bbox=(xx0, yy0, xx1, yy1))
+
+        if best_candidate is not None:
+            out.append(best_candidate)
+            consumed_component_ids.add(cid)
+
+    # Top-seat vertical JOKER can also merge with surrounding pixels into one
+    # oversized center blob, then get dropped by normal size/white filters.
+    # Split by column projection and recover a tall/narrow joker slice.
+    oversized_top_min_bw = max(46, scaled(40, w))
+    oversized_top_max_bw = max(oversized_top_min_bw + 1, scaled(92, w))
+    oversized_top_min_bh = max(58, scaled(54, w))
+    oversized_top_max_bh = max(oversized_top_min_bh + 1, scaled(116, w))
+    oversized_top_y_min = int(h * 0.15)
+    oversized_top_y_max = int(h * 0.40)
+    oversized_top_x_min = int(w * 0.34)
+    oversized_top_x_max = int(w * 0.66)
+    oversized_top_seg_min_w = max(10, scaled(8, w))
+    oversized_top_seg_max_w = max(20, scaled(21, w))
+    oversized_top_seg_min_aspect = 3.2
+    for cid, x0, y0, x1, y1, bw, bh, area in components:
+        if cid in consumed_component_ids:
+            continue
+        cx = (x0 + x1) / 2.0
+        if not (oversized_top_min_bw <= bw <= oversized_top_max_bw):
+            continue
+        if not (oversized_top_min_bh <= bh <= oversized_top_max_bh):
+            continue
+        if not (oversized_top_y_min <= y0 <= oversized_top_y_max):
+            continue
+        if not (oversized_top_x_min <= cx <= oversized_top_x_max):
+            continue
+
+        comp_mask = labels[y0:y1, x0:x1] == cid
+        col_score = comp_mask.sum(axis=0)
+        if col_score.size == 0:
+            continue
+        peak = int(col_score.max())
+        if peak < 10:
+            continue
+        col_thr = max(10, int(round(peak * 0.24)))
+        segments: List[Tuple[int, int]] = []
+        in_seg = False
+        seg_start = 0
+        for xx, val in enumerate(col_score):
+            if val >= col_thr and not in_seg:
+                seg_start = xx
+                in_seg = True
+            elif in_seg and val < col_thr:
+                if xx - seg_start >= oversized_top_seg_min_w:
+                    segments.append((seg_start, xx))
+                in_seg = False
+        if in_seg and len(col_score) - seg_start >= oversized_top_seg_min_w:
+            segments.append((seg_start, len(col_score)))
+
+        best_candidate: DetectResult | None = None
+        best_score = -1.0
+        for sx0, sx1 in segments:
+            sw = sx1 - sx0
+            if sw < oversized_top_seg_min_w or sw > oversized_top_seg_max_w:
+                continue
+            pad = max(1, scaled(1, w))
+            xx0 = max(0, x0 + sx0 - pad)
+            xx1 = min(w, x0 + sx1 + pad)
+            yy0 = max(0, y0 - pad)
+            yy1 = min(h, y1 + pad)
+            seg_w = max(1, xx1 - xx0)
+            seg_h = max(1, yy1 - yy0)
+            if (seg_h / seg_w) < oversized_top_seg_min_aspect:
+                continue
+
+            crop = img[yy0:yy1, xx0:xx1]
+            joker_score = joker_template_score(crop, templates)
+            if joker_score < 0.62:
+                continue
+
+            ctx_x1 = min(w, xx1 + scaled(26, w))
+            ctx_y1 = min(h, yy1 + scaled(38, w))
+            ctx_white = white_card_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
+            if ctx_white < 0.28:
+                continue
+
+            rank = refine_joker_rank(crop)
+            if joker_score > best_score:
+                best_score = joker_score
+                best_candidate = DetectResult(rank=rank, score=joker_score, bbox=(xx0, yy0, xx1, yy1))
+
+        if best_candidate is not None:
+            out.append(best_candidate)
+            consumed_component_ids.add(cid)
+
     # Handle short-lived center overlays that merge two self-seat ranks into one wide blob
     # (e.g. "6 6" under a banner). Split by column projection and classify each slice.
     split_source_ids: set[int] = set()
@@ -966,6 +1144,104 @@ def detect_table_ranks(
             continue
 
         out.append(DetectResult(rank=rank, score=score, bbox=(xx0, yy0, xx1, yy1)))
+
+    # Generic wide-blob rank-slice rescue:
+    # Some rank glyphs merge with adjacent UI/edge pixels into a wide component,
+    # so normal width gates drop them. For any such blob, split by column
+    # projection and classify compact vertical slices as rank candidates.
+    wide_blob_min_score = 0.72
+    wide_blob_min_white = 0.56
+    wide_blob_min_bw = max(max_bw + scaled(6, w), scaled(40, w))
+    wide_blob_max_bw = max(wide_blob_min_bw + 1, scaled(96, w))
+    wide_blob_min_bh = max(18, min_bh - scaled(6, w))
+    wide_blob_max_bh = max(wide_blob_min_bh + 1, scaled(48, w))
+    wide_blob_seg_min_w = max(10, scaled(10, w))
+    wide_blob_seg_max_w = max(24, scaled(24, w))
+    wide_blob_seg_min_aspect = 1.20
+    wide_blob_local_gap = max(12, scaled(14, w))
+
+    def has_local_detection_for_blob(x0: int, y0: int, x1: int, y1: int) -> bool:
+        for it in out:
+            cx = (it.bbox[0] + it.bbox[2]) / 2.0
+            cy = (it.bbox[1] + it.bbox[3]) / 2.0
+            if (x0 - wide_blob_local_gap) <= cx <= (x1 + wide_blob_local_gap) and (
+                (y0 - wide_blob_local_gap) <= cy <= (y1 + wide_blob_local_gap)
+            ):
+                return True
+        return False
+
+    def best_wide_blob_slice_candidate(
+        cid: int, x0: int, y0: int, x1: int, y1: int, bw: int, bh: int
+    ) -> DetectResult | None:
+        if cid in consumed_component_ids:
+            return None
+        if bw < wide_blob_min_bw or bw > wide_blob_max_bw:
+            return None
+        if bh < wide_blob_min_bh or bh > wide_blob_max_bh:
+            return None
+        if has_local_detection_for_blob(x0, y0, x1, y1):
+            return None
+
+        comp_mask = labels[y0:y1, x0:x1] == cid
+        col_score = comp_mask.sum(axis=0)
+        if col_score.size == 0:
+            return None
+        peak = int(col_score.max())
+        if peak < 8:
+            return None
+
+        col_thr = max(8, int(round(peak * 0.24)))
+        segments: List[Tuple[int, int]] = []
+        in_seg = False
+        seg_start = 0
+        for xx, val in enumerate(col_score):
+            if val >= col_thr and not in_seg:
+                seg_start = xx
+                in_seg = True
+            elif in_seg and val < col_thr:
+                if xx - seg_start >= wide_blob_seg_min_w:
+                    segments.append((seg_start, xx))
+                in_seg = False
+        if in_seg and len(col_score) - seg_start >= wide_blob_seg_min_w:
+            segments.append((seg_start, len(col_score)))
+
+        best: DetectResult | None = None
+        for sx0, sx1 in segments:
+            sw = sx1 - sx0
+            if sw < wide_blob_seg_min_w or sw > wide_blob_seg_max_w:
+                continue
+            pad = max(1, scaled(1, w))
+            xx0 = max(0, x0 + sx0 - pad)
+            xx1 = min(w, x0 + sx1 + pad)
+            yy0 = max(0, y0 - pad)
+            yy1 = min(h, y1 + pad)
+            seg_w = max(1, xx1 - xx0)
+            seg_h = max(1, yy1 - yy0)
+            if (seg_h / seg_w) < wide_blob_seg_min_aspect:
+                continue
+
+            pred = classify_rank(img[yy0:yy1, xx0:xx1], templates)
+            if pred is None:
+                continue
+            rank, score = pred
+            if rank in {"JOKER", "BLACK_JOKER", "RED_JOKER"} or score < wide_blob_min_score:
+                continue
+
+            ctx_x1 = min(w, xx1 + scaled(28, w))
+            ctx_y1 = min(h, yy1 + scaled(40, w))
+            ctx_white = white_card_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
+            if ctx_white < wide_blob_min_white:
+                continue
+
+            cand = DetectResult(rank=rank, score=score, bbox=(xx0, yy0, xx1, yy1))
+            if best is None or cand.score > best.score:
+                best = cand
+        return best
+
+    for cid, x0, y0, x1, y1, bw, bh, _ in components:
+        cand = best_wide_blob_slice_candidate(cid, x0, y0, x1, y1, bw, bh)
+        if cand is not None:
+            out.append(cand)
 
     # De-duplicate near identical hits
     final: List[DetectResult] = []
