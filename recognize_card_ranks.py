@@ -589,13 +589,24 @@ def classify_rank(
     fg = extract_foreground_mask(crop_rgb)
     if fg is None:
         return None
+
+    # Ignore tiny horizontal-noise blobs (usually card-border fragments).
+    fg_h, fg_w = fg.shape
+    fg_pixels = int(fg.sum())
+    if fg_h < 10 or fg_w < 6:
+        return None
+    if (fg_h / max(1, fg_w)) < 0.45 and fg_pixels < 120:
+        return None
+
     feat = normalize_mask(fg)
 
     best_rank = ""
     best_score = -1.0
     joker_score = -1.0
+    rank_scores: Dict[str, float] = {}
     for rank, tpl_list in templates.items():
         score = max(iou_score(feat, tpl) for tpl in tpl_list)
+        rank_scores[rank] = score
         if rank == "JOKER":
             joker_score = score
         if score > best_score:
@@ -629,6 +640,22 @@ def classify_rank(
         and fg.shape[0] >= 24
     ):
         best_rank = "JOKER"
+
+    # Q is frequently over-picked when neighboring card borders add a short
+    # horizontal stroke to the glyph tail. If Q has no clear margin over the
+    # next best non-Q class, prefer that non-Q class.
+    if best_rank == "Q" and best_score < 0.80:
+        best_non_q_rank = ""
+        best_non_q_score = -1.0
+        for rank, score in rank_scores.items():
+            if rank in {"Q", "JOKER"}:
+                continue
+            if score > best_non_q_score:
+                best_non_q_score = score
+                best_non_q_rank = rank
+        if best_non_q_rank and (best_score - best_non_q_score) < 0.20:
+            best_rank = best_non_q_rank
+            best_score = best_non_q_score
 
     if best_rank == "JOKER":
         best_rank = refine_joker_rank(crop_rgb)
@@ -1366,9 +1393,51 @@ def smooth_column_predictions(results: List[DetectResult]) -> List[DetectResult]
     for r in results:
         grouped[r.bbox[0]].append(r)
 
+    def force_singleton_outlier_to_mode(items: List[DetectResult]) -> List[DetectResult]:
+        """
+        In one x-column, stacked cards are expected to share the same rank.
+        If a dense column has only one non-joker outlier, rewrite it to mode.
+        """
+        if len(items) < 4:
+            return items
+
+        normal_items = [x for x in items if x.rank not in {"JOKER", "BLACK_JOKER", "RED_JOKER"}]
+        if len(normal_items) < 4:
+            return items
+
+        rank_counts = Counter(x.rank for x in normal_items)
+        if len(rank_counts) != 2:
+            return items
+        major_rank, major_count = rank_counts.most_common(1)[0]
+        minor_rank, minor_count = min(rank_counts.items(), key=lambda kv: kv[1])
+        if major_count < len(normal_items) - 1 or minor_count != 1:
+            return items
+
+        patched: List[DetectResult] = []
+        patched_once = False
+        for item in items:
+            if (
+                not patched_once
+                and item.rank == minor_rank
+                and item.rank not in {"JOKER", "BLACK_JOKER", "RED_JOKER"}
+            ):
+                patched.append(
+                    DetectResult(
+                        rank=major_rank,
+                        score=item.score,
+                        bbox=item.bbox,
+                        is_wildcard=item.is_wildcard,
+                    )
+                )
+                patched_once = True
+            else:
+                patched.append(item)
+        return patched
+
     out: List[DetectResult] = []
     for _, items in grouped.items():
         items.sort(key=lambda x: x.bbox[1])
+        items = force_singleton_outlier_to_mode(items)
         ranks = [x.rank for x in items if x.rank not in {"JOKER", "BLACK_JOKER", "RED_JOKER"}]
         mode_rank = ""
         mode_count = 0

@@ -22,7 +22,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass
 from itertools import product
 from pathlib import Path
-from typing import Dict, Iterable, List, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image, ImageGrab
@@ -101,6 +101,7 @@ class Event:
     signature: str
     confidence: float
     trump_rank: str = ""
+    hand_snapshot_frame_id: Optional[int] = None
 
 
 def card_sort_key(card: CardItem) -> Tuple[int, int, str]:
@@ -388,10 +389,8 @@ def repair_low_confidence_by_pattern(
     fixed_counts = Counter(r.rank for r in results if not r.is_wildcard)
     baseline = best_pattern_match(fixed_counts, wildcard_count, card_count)
     if baseline is not None:
-        # Already forms a valid supported pattern.
-        # For high-confidence groups, keep as-is.
-        if avg_conf >= low_conf_threshold:
-            return results
+        # Already forms a valid supported pattern, do not rewrite.
+        return results
 
     adjustable_idx = [i for i, r in enumerate(results) if (not r.is_wildcard and r.score < low_conf_threshold)]
     if not adjustable_idx or len(adjustable_idx) > max_adjustable:
@@ -578,13 +577,19 @@ def emit_event(event: Event, jsonl_path: Path | None, detail_log_path: Path | No
         "signature": event.signature,
         "confidence": round(event.confidence, 4),
         "trump_rank": event.trump_rank,
+        "hand_snapshot_frame_id": event.hand_snapshot_frame_id,
     }
     line = json.dumps(payload, ensure_ascii=False)
     append_line(detail_log_path, line)
     append_line(jsonl_path, line)
 
-    # Console stays concise: only init_hand/play, and only player/signature.
-    if event.type in {"init_hand", "play"}:
+    # Console stays concise:
+    # - init_hand: include trump rank
+    # - play: keep original player/signature only
+    if event.type == "init_hand":
+        trump_text = event.trump_rank if event.trump_rank else "?"
+        print(f"{event.player}\t{event.signature}\ttrump={trump_text}", flush=True)
+    elif event.type == "play":
         print(f"{event.player}\t{event.signature}", flush=True)
 
 
@@ -638,6 +643,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--fps", type=float, default=2.0, help="Capture fps in screen mode.")
     p.add_argument("--stable-frames", type=int, default=3, help="Frames required for stable event.")
     p.add_argument("--min-init-hand", type=int, default=12, help="Minimum hand cards to emit init_hand.")
+    p.add_argument(
+        "--init-hand-min-frame",
+        type=int,
+        default=15,
+        help="Do not emit init_hand before this frame index (set 0 to disable).",
+    )
+    p.add_argument(
+        "--log-hand-signatures",
+        action="store_true",
+        help="Write per-frame self hand signature probes to detail log for debugging.",
+    )
     p.add_argument("--jsonl", default="events.jsonl", help="Append events to JSONL file. Use '-' to disable.")
     p.add_argument(
         "--detail-log",
@@ -720,6 +736,7 @@ def main() -> None:
     trump_candidate_cnt = 0
     trump_delay_frames = int(round(max(0.0, args.trump_detect_delay_sec) * max(0.1, args.fps)))
     init_hand_done = False
+    pending_init: Event | None = None
     frame_id = 0
     event_id = 0
 
@@ -785,10 +802,26 @@ def main() -> None:
 
         hand_cards = cards_from_results(hand_results)
         hand_sig = cards_signature(hand_cards)
+        if args.log_hand_signatures:
+            append_line(
+                detail_log_path,
+                json.dumps(
+                    {
+                        "type": "hand_signature_probe",
+                        "frame_id": frame_id,
+                        "count": len(hand_cards),
+                        "signature": hand_sig,
+                        "confidence": round(mean_confidence(hand_results), 4),
+                    },
+                    ensure_ascii=False,
+                ),
+            )
 
         if not init_hand_done and len(hand_cards) >= args.min_init_hand:
-            if hand_latch.update("self", hand_sig):
-                event = Event(
+            if hand_latch.update("self", hand_sig) and pending_init is None:
+                # Freeze the first stable hand snapshot; do not overwrite it while
+                # waiting for trump rank readiness.
+                pending_init = Event(
                     ts=time.time(),
                     frame_id=frame_id,
                     event_id=0,
@@ -799,10 +832,22 @@ def main() -> None:
                     signature=hand_sig,
                     confidence=mean_confidence(hand_results),
                     trump_rank=trump_rank or "",
+                    hand_snapshot_frame_id=frame_id,
                 )
-                emit_with_ids(event)
+
+        if not init_hand_done and pending_init is not None:
+            # Wait until UI settles and trump rank is reliable enough to attach.
+            # If trump is user-overridden, it's ready from start.
+            trump_ready = bool(args.trump_rank) or bool(trump_rank)
+            frame_ready = frame_id >= max(0, args.init_hand_min_frame)
+            if trump_ready and frame_ready:
+                pending_init.ts = time.time()
+                pending_init.frame_id = frame_id
+                pending_init.trump_rank = trump_rank or ""
+                emit_with_ids(pending_init)
                 init_hand_done = True
-                hand_latch.mark_emitted("self", hand_sig)
+                hand_latch.mark_emitted("self", pending_init.signature)
+                pending_init = None
 
         by_seat = split_table_by_seat(table_results, frame.shape[1], frame.shape[0])
         for seat in SEATS:
