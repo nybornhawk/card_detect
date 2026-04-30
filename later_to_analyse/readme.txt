@@ -1,3 +1,7 @@
+python realtime_card_events.py --bbox 0,0,1119,696 --jsonl - --save-frame-dir .\replay\raw --save-debug-dir .\replay\debug
+
+流程: detect -> crop -> mask -> compare?
+
 - 给出连通域叠加图和二值化 text mask 原图
 
 text mask 的生成原理就是这几步（在 recognize_card_ranks.py (line 649)）：

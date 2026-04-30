@@ -219,7 +219,8 @@ def extract_foreground_mask(crop_rgb: np.ndarray) -> np.ndarray | None:
     fg = black | red
     fg = ndi.binary_opening(fg, structure=np.ones((2, 2)))
     fg = ndi.binary_closing(fg, structure=np.ones((2, 2)))
-    fg = ndi.binary_fill_holes(fg)
+    # Keep inner holes for rank discrimination (e.g. 4/6/8/9/10/Q).
+    # Filling holes tends to blur these classes and increases confusion.
 
     fg = prune_rank_components(fg)
     ys, xs = np.where(fg)
@@ -641,21 +642,23 @@ def classify_rank(
     ):
         best_rank = "JOKER"
 
-    # Q is frequently over-picked when neighboring card borders add a short
-    # horizontal stroke to the glyph tail. If Q has no clear margin over the
-    # next best non-Q class, prefer that non-Q class.
-    if best_rank == "Q" and best_score < 0.80:
-        best_non_q_rank = ""
-        best_non_q_score = -1.0
-        for rank, score in rank_scores.items():
-            if rank in {"Q", "JOKER"}:
-                continue
-            if score > best_non_q_score:
-                best_non_q_score = score
-                best_non_q_rank = rank
-        if best_non_q_rank and (best_score - best_non_q_score) < 0.20:
-            best_rank = best_non_q_rank
-            best_score = best_non_q_score
+    # Sticky-bridge rescue for 3 vs 8:
+    # if 8 only wins by a small margin, try a light vertical opening to break
+    # accidental horizontal bridges, then re-score 3/8.
+    if best_rank == "8":
+        s8 = rank_scores.get("8", -1.0)
+        s3 = rank_scores.get("3", -1.0)
+        if s3 >= 0 and s8 >= 0 and (s8 - s3) <= 0.08 and s8 < 0.86:
+            fg_db = ndi.binary_opening(fg.astype(bool), structure=np.ones((2, 1)))
+            fg_db = ndi.binary_closing(fg_db, structure=np.ones((2, 1)))
+            fg_db = prune_rank_components(fg_db)
+            if int(fg_db.sum()) > 0 and templates.get("3") and templates.get("8"):
+                feat_db = normalize_mask(fg_db)
+                s3_db = max(iou_score(feat_db, t) for t in templates["3"])
+                s8_db = max(iou_score(feat_db, t) for t in templates["8"])
+                if s3_db > max(s3, s8_db) and (s3_db - s8_db) >= 0.01:
+                    best_rank = "3"
+                    best_score = float(s3_db)
 
     if best_rank == "JOKER":
         best_rank = refine_joker_rank(crop_rgb)

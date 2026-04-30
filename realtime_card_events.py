@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
-from PIL import Image, ImageGrab
+from PIL import Image, ImageDraw, ImageGrab
 
 from recognize_card_ranks import (
     DEFAULT_TRUMP_TEMPLATE_DIR,
@@ -34,7 +34,6 @@ from recognize_card_ranks import (
     detect_hand_ranks,
     detect_trump_rank,
     detect_table_ranks,
-    draw_debug,
     ensure_trump_templates,
     ensure_templates,
     load_templates,
@@ -102,6 +101,29 @@ class Event:
     confidence: float
     trump_rank: str = ""
     hand_snapshot_frame_id: Optional[int] = None
+
+
+def draw_debug_split_sources(
+    img: np.ndarray,
+    hand_results: Iterable[DetectResult],
+    table_results: Iterable[DetectResult],
+    output_path: Path,
+) -> None:
+    pil = Image.fromarray(img)
+    draw = ImageDraw.Draw(pil)
+
+    def draw_group(items: Iterable[DetectResult], box_color: Tuple[int, int, int], label_prefix: str) -> None:
+        for item in items:
+            x0, y0, x1, y1 = item.bbox
+            draw.rectangle([x0, y0, x1, y1], outline=box_color, width=2)
+            suffix = "*" if item.is_wildcard else ""
+            label = f"{label_prefix}:{item.rank}{suffix}:{item.score:.2f}"
+            draw.text((x0, max(0, y0 - 14)), label, fill=box_color)
+
+    # Red for hand OCR, cyan for table OCR.
+    draw_group(hand_results, (255, 0, 0), "H")
+    draw_group(table_results, (0, 255, 255), "T")
+    pil.save(output_path)
 
 
 def card_sort_key(card: CardItem) -> Tuple[int, int, str]:
@@ -650,6 +672,15 @@ def parse_args() -> argparse.Namespace:
         help="Do not emit init_hand before this frame index (set 0 to disable).",
     )
     p.add_argument(
+        "--init-hand-max-wait-frames",
+        type=int,
+        default=17,
+        help=(
+            "After snapshot is frozen, emit init_hand even if trump is unknown after this many frames "
+            "(set <0 to disable timeout fallback)."
+        ),
+    )
+    p.add_argument(
         "--log-hand-signatures",
         action="store_true",
         help="Write per-frame self hand signature probes to detail log for debugging.",
@@ -798,7 +829,12 @@ def main() -> None:
             frame, detect_table_ranks(frame, templates), mode="table", trump_rank=trump_rank
         )
         if save_debug_dir is not None:
-            draw_debug(frame, [*hand_results, *table_results], save_debug_dir / f"frame_{frame_id:06d}.png")
+            draw_debug_split_sources(
+                frame,
+                hand_results,
+                table_results,
+                save_debug_dir / f"frame_{frame_id:06d}.png",
+            )
 
         hand_cards = cards_from_results(hand_results)
         hand_sig = cards_signature(hand_cards)
@@ -840,7 +876,27 @@ def main() -> None:
             # If trump is user-overridden, it's ready from start.
             trump_ready = bool(args.trump_rank) or bool(trump_rank)
             frame_ready = frame_id >= max(0, args.init_hand_min_frame)
-            if trump_ready and frame_ready:
+            wait_timeout = False
+            if args.init_hand_max_wait_frames >= 0 and pending_init.hand_snapshot_frame_id is not None:
+                wait_timeout = (
+                    frame_id - pending_init.hand_snapshot_frame_id >= args.init_hand_max_wait_frames
+                )
+            if frame_ready and (trump_ready or wait_timeout):
+                if wait_timeout and not trump_ready:
+                    append_line(
+                        detail_log_path,
+                        json.dumps(
+                            {
+                                "type": "init_hand_timeout_fallback",
+                                "frame_id": frame_id,
+                                "hand_snapshot_frame_id": pending_init.hand_snapshot_frame_id,
+                                "waited_frames": frame_id - (pending_init.hand_snapshot_frame_id or frame_id),
+                                "trump_rank": trump_rank or "",
+                                "message": "emit init_hand without trump because trump is not ready",
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
                 pending_init.ts = time.time()
                 pending_init.frame_id = frame_id
                 pending_init.trump_rank = trump_rank or ""
