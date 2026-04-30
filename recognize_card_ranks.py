@@ -525,7 +525,7 @@ def find_hand_card_edges(img: np.ndarray) -> Tuple[np.ndarray, int, int, List[in
     selected.sort()
 
     # Keep almost full width so side columns are not dropped on wider hand layouts.
-    x_min = int(w * 0.02)
+    x_min = int(w * 0.015)
     x_max = int(w * 0.95)
     selected = [x for x in selected if x_min <= x <= x_max]
     return white, y0, y1, selected
@@ -1236,8 +1236,13 @@ def detect_table_ranks(
         is_tall_joker_shape = (
             joker_tall_min_bw <= bw <= joker_tall_max_bw and joker_tall_min_bh <= bh <= joker_tall_max_bh
         )
+        is_tall_rank_with_suit = (
+            min_bw <= bw <= max_bw
+            and max_bh < bh < joker_tall_min_bh
+            and area >= min_area
+        )
         if bw < min_bw or bw > max_bw or bh < min_bh or bh > max_bh or area < min_area:
-            if not is_tall_joker_shape:
+            if not is_tall_joker_shape and not is_tall_rank_with_suit:
                 continue
 
         pad = max(1, scaled(1, w))
@@ -1245,6 +1250,19 @@ def detect_table_ranks(
         yy0 = max(0, y0 - pad)
         xx1 = min(w, x1 + pad)
         yy1 = min(h, y1 + pad)
+
+        if is_tall_rank_with_suit:
+            rank_yy1 = min(h, y0 + max_bh)
+            pred = classify_rank(img[yy0:rank_yy1, xx0:xx1], templates)
+            if pred is None:
+                continue
+            rank, score = pred
+            if rank in {"JOKER", "BLACK_JOKER", "RED_JOKER"} or score < min_score:
+                continue
+            if not table_context_ok(img, xx0, yy0, xx1, rank_yy1, score, strict_min_white=0.45):
+                continue
+            out.append(DetectResult(rank=rank, score=score, bbox=(xx0, yy0, xx1, rank_yy1)))
+            continue
 
         if is_tall_joker_shape:
             crop = img[yy0:yy1, xx0:xx1]
