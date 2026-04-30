@@ -895,7 +895,7 @@ def detect_table_ranks(
     joker_tall_min_bh = max(48, scaled(58, w))
     joker_tall_max_bh = max(joker_tall_min_bh + 1, scaled(95, w))
 
-    y_min = int(h * 0.12)
+    y_min = int(h * 0.22)
     y_max = int(h * 0.46)
     x_min = int(w * 0.08)
     x_max = int(w * 0.92)

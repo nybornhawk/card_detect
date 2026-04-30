@@ -21,3 +21,37 @@ text = (black | red) & card_zone
 形态学清理
 opening(2x2)、closing(2x2)、fill_holes
 见 recognize_card_ranks.py (line 662)
+
+
+出牌候选范围
+==================
+每一帧的“出牌区候选总范围”是动态按画面尺寸计算的，但比例是固定的。
+当前代码在 detect_table_ranks() 里用的是::
+
+   x = 0.08 * width  ~ 0.92 * width
+   y = 0.18 * height ~ 0.46 * height
+
+所以如果画面一直是 1119x696，像素框就是固定的 x=89~1029, y=125~320；如果窗口缩放了，它会按新宽高重新算。
+
+不是按玩家分别设定候选范围。流程是先用一个全局出牌候选范围找所有可能的牌面文字，然后再按每个检测框的中心点分配给玩家。
+玩家归属逻辑在 detect_seat_for_table_card() ::
+
+    left:  cx < 0.30w 且 cy < 0.72h
+    right: cx > 0.70w 且 cy < 0.72h
+    top:   cy < 0.34h
+    self:  0.30w <= cx <= 0.70w 且 cy < 0.72h
+
+注意这里有优先级：先判断 left/right，再判断 top，再判断 self。所以左上/右上的牌会优先归 left/right，不会被 top 抢走。
+
+也就是说，现在不是“四个玩家各自一块候选区”，而是::
+
+    全局候选范围 -> 识别牌面 -> 按 bbox 中心点分玩家
+
+
+见图: table_candidate_and_seat_zones.png
+
+红框：全局出牌候选范围，只有红框内的文字/牌面会进入 detect_table_ranks()。
+黄色：left 归属区
+绿色：top 归属区
+蓝色：right 归属区
+紫色：self 归属区

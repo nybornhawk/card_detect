@@ -136,11 +136,21 @@ def cards_from_results(results: Iterable[DetectResult]) -> List[CardItem]:
     return cards
 
 
+def cards_from_results_in_table_order(results: Iterable[DetectResult]) -> List[CardItem]:
+    return [CardItem(rank=r.rank, wildcard=r.is_wildcard) for r in results]
+
+
 def cards_signature(cards: List[CardItem]) -> str:
     if not cards:
         return ""
     parts = [f"{c.rank}{'*' if c.wildcard else ''}" for c in cards]
     return " ".join(parts)
+
+
+def cards_rank_signature(cards: List[CardItem]) -> str:
+    if not cards:
+        return ""
+    return " ".join(c.rank for c in cards)
 
 
 def mean_confidence(results: Iterable[DetectResult]) -> float:
@@ -900,6 +910,10 @@ def main() -> None:
                 pending_init.ts = time.time()
                 pending_init.frame_id = frame_id
                 pending_init.trump_rank = trump_rank or ""
+                if cards_rank_signature(pending_init.cards) == cards_rank_signature(hand_cards):
+                    pending_init.cards = hand_cards
+                    pending_init.signature = hand_sig
+                    pending_init.confidence = mean_confidence(hand_results)
                 emit_with_ids(pending_init)
                 init_hand_done = True
                 hand_latch.mark_emitted("self", pending_init.signature)
@@ -909,7 +923,7 @@ def main() -> None:
         for seat in SEATS:
             seat_results = repair_singleton_rank_outlier(by_seat[seat])
             seat_results = repair_low_confidence_by_pattern(seat_results)
-            seat_cards = cards_from_results(seat_results)
+            seat_cards = cards_from_results_in_table_order(seat_results)
             seat_conf = mean_confidence(seat_results)
             seat_cards, seat_conf = stabilize_same_rank_count_dropout(
                 seat,
