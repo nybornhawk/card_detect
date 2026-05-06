@@ -887,6 +887,7 @@ def detect_table_ranks(
 
     min_bw = max(8, scaled(10, w))
     max_bw = max(min_bw + 1, scaled(32, w))
+    near_wide_max_bw = max_bw + max(2, scaled(3, w))
     min_bh = max(16, scaled(24, w))
     max_bh = max(min_bh + 1, scaled(38, w))
     min_area = max(60, scaled(80, w))
@@ -1245,6 +1246,11 @@ def detect_table_ranks(
             and max_bh < bh < joker_tall_min_bh
             and area >= min_area
         )
+        is_near_wide_rank = (
+            max_bw < bw <= near_wide_max_bw
+            and min_bh <= bh <= max_bh
+            and area >= min_area
+        )
         is_oversized_rank_merge = (
             bw > max_bw
             and bh > max_bh
@@ -1253,7 +1259,12 @@ def detect_table_ranks(
             and area >= min_area
         )
         if bw < min_bw or bw > max_bw or bh < min_bh or bh > max_bh or area < min_area:
-            if not is_tall_joker_shape and not is_tall_rank_with_suit and not is_oversized_rank_merge:
+            if (
+                not is_tall_joker_shape
+                and not is_tall_rank_with_suit
+                and not is_near_wide_rank
+                and not is_oversized_rank_merge
+            ):
                 continue
 
         pad = max(1, scaled(1, w))
