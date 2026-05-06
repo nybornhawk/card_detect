@@ -175,7 +175,7 @@ def detect_seat_for_table_card(bbox: Tuple[int, int, int, int], width: int, heig
     return "unknown"
 
 
-def repair_singleton_row_split(by_seat: Dict[str, List[DetectResult]], height: int) -> None:
+def repair_singleton_row_split(by_seat: Dict[str, List[DetectResult]], width: int, height: int) -> None:
     """Fix one-card seat split on the same row caused by hard seat boundaries."""
     all_items: List[Tuple[str, DetectResult]] = []
     for seat in SEATS:
@@ -214,8 +214,21 @@ def repair_singleton_row_split(by_seat: Dict[str, List[DetectResult]], height: i
         if not edge_match:
             continue
 
+        # Guard against carrying over a far-away stale card from another seat.
+        # Only merge when the minority edge card is spatially close to majority row.
+        minor_idx = 0 if ordered[0][0] == minor_seat else (len(ordered) - 1)
+        neighbor_idx = 1 if minor_idx == 0 else (len(ordered) - 2)
+        mx0, _, mx1, _ = ordered[minor_idx][1].bbox
+        nx0, _, nx1, _ = ordered[neighbor_idx][1].bbox
+        minor_cx = (mx0 + mx1) / 2.0
+        neigh_cx = (nx0 + nx1) / 2.0
+        edge_neighbor_gap = abs(minor_cx - neigh_cx)
+        max_merge_gap = max(44, int(round(width * 0.09)))
+        if edge_neighbor_gap > max_merge_gap:
+            continue
+
         # The minority seat has only one edge card in this row; merge it into majority seat.
-        reassign_item = next(item for seat, item in ordered if seat == minor_seat)
+        reassign_item = ordered[minor_idx][1]
         by_seat[minor_seat].remove(reassign_item)
         by_seat[major_seat].append(reassign_item)
 
@@ -227,7 +240,7 @@ def split_table_by_seat(results: List[DetectResult], width: int, height: int) ->
         if seat in by_seat:
             by_seat[seat].append(r)
 
-    repair_singleton_row_split(by_seat, height)
+    repair_singleton_row_split(by_seat, width, height)
 
     # Any table play for a seat should stay on a single horizontal row.
     # Drop low outliers that often come from suit/level marks near the cards.
