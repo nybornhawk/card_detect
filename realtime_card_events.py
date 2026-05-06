@@ -769,7 +769,8 @@ def main() -> None:
     if detail_log_path is not None:
         detail_log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    hand_latch = StableLatch(["self"], args.stable_frames)
+    # init_hand should keep at least one-frame debounce even when --stable-frames=1.
+    hand_latch = StableLatch(["self"], max(2, args.stable_frames))
     seat_latch = StableLatch(SEATS, args.stable_frames)
     seat_peak_cards: Dict[str, List[CardItem]] = {s: [] for s in SEATS}
     seat_peak_conf: Dict[str, float] = {s: 0.0 for s in SEATS}

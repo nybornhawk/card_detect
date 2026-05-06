@@ -1229,6 +1229,10 @@ def detect_table_ranks(
 
     components_for_classify = [c for c in components if c[0] not in split_source_ids]
     components_for_classify.extend(synthetic_components)
+    # Animation overlays can merge rank+noise into an oversized blob.
+    # In that case, try a fixed-size top-left rank crop instead of dropping it.
+    oversized_rank_max_bw = max(max_bw + scaled(30, w), scaled(68, w))
+    oversized_rank_max_bh = max(max_bh + scaled(34, w), scaled(76, w))
 
     for i, x0, y0, x1, y1, bw, bh, area in components_for_classify:
         if i in consumed_component_ids:
@@ -1241,8 +1245,15 @@ def detect_table_ranks(
             and max_bh < bh < joker_tall_min_bh
             and area >= min_area
         )
+        is_oversized_rank_merge = (
+            bw > max_bw
+            and bh > max_bh
+            and bw <= oversized_rank_max_bw
+            and bh <= oversized_rank_max_bh
+            and area >= min_area
+        )
         if bw < min_bw or bw > max_bw or bh < min_bh or bh > max_bh or area < min_area:
-            if not is_tall_joker_shape and not is_tall_rank_with_suit:
+            if not is_tall_joker_shape and not is_tall_rank_with_suit and not is_oversized_rank_merge:
                 continue
 
         pad = max(1, scaled(1, w))
@@ -1250,6 +1261,24 @@ def detect_table_ranks(
         yy0 = max(0, y0 - pad)
         xx1 = min(w, x1 + pad)
         yy1 = min(h, y1 + pad)
+
+        if is_oversized_rank_merge:
+            # Use a compact top-left crop; merged blobs often carry extra pixels
+            # on the right/down side due transient animation overlays.
+            rank_crop_w = max(min_bw, int(round(max_bw * 0.56)))
+            rank_crop_h = max(min_bh, max_bh)
+            rank_x1 = min(w, xx0 + rank_crop_w)
+            rank_y1 = min(h, yy0 + rank_crop_h)
+            pred = classify_rank(img[yy0:rank_y1, xx0:rank_x1], templates)
+            if pred is None:
+                continue
+            rank, score = pred
+            if rank in {"JOKER", "BLACK_JOKER", "RED_JOKER"} or score < min_score:
+                continue
+            if not table_context_ok(img, xx0, yy0, rank_x1, rank_y1, score, strict_min_white=0.35):
+                continue
+            out.append(DetectResult(rank=rank, score=score, bbox=(xx0, yy0, rank_x1, rank_y1)))
+            continue
 
         if is_tall_rank_with_suit:
             rank_yy1 = min(h, y0 + max_bh)
