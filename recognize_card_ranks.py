@@ -1356,6 +1356,24 @@ def detect_table_ranks(
             continue
 
         if is_tall_rank_with_suit:
+            # Center-seat JOKER can be truncated by animation and appear as a
+            # narrow/tall fragment (e.g. only lower "OKER"), which falls into
+            # this branch and was previously dropped by non-joker-only logic.
+            # Try a dedicated joker recovery first, then fallback to normal rank.
+            center_lane = int(w * 0.40) <= ((x0 + x1) / 2.0) <= int(w * 0.62)
+            glyph_aspect = float(bh / max(1, bw))
+            if center_lane and glyph_aspect >= 2.6:
+                crop_full = img[yy0:yy1, xx0:xx1]
+                joker_score = joker_template_score(crop_full, templates)
+                if joker_score >= 0.52:
+                    ctx_x1 = min(w, xx1 + scaled(26, w))
+                    ctx_y1 = min(h, yy1 + scaled(38, w))
+                    ctx_white = white_card_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
+                    if ctx_white >= 0.30:
+                        rank = refine_joker_rank(crop_full)
+                        out.append(DetectResult(rank=rank, score=joker_score, bbox=(xx0, yy0, xx1, yy1)))
+                        continue
+
             rank_yy1 = min(h, y0 + max_bh)
             pred = classify_rank(img[yy0:rank_yy1, xx0:xx1], templates)
             if pred is None:
@@ -1403,7 +1421,7 @@ def detect_table_ranks(
     # Some rank glyphs merge with adjacent UI/edge pixels into a wide component,
     # so normal width gates drop them. For any such blob, split by column
     # projection and classify compact vertical slices as rank candidates.
-    wide_blob_min_score = 0.72
+    wide_blob_min_score = 0.70
     wide_blob_min_white = 0.56
     wide_blob_min_bw = max(max_bw + scaled(6, w), scaled(40, w))
     wide_blob_max_bw = max(wide_blob_min_bw + 1, scaled(96, w))
