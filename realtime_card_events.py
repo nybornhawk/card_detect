@@ -191,6 +191,37 @@ def mean_confidence(results: Iterable[DetectResult]) -> float:
     return float(sum(values) / len(values)) if values else 0.0
 
 
+def detect_action_prompt_overlay(frame: np.ndarray) -> Tuple[bool, float, float]:
+    """
+    Detect central action buttons ("不出/提示/出牌") overlay.
+
+    When present, left/right table cards may be partially occluded by the buttons.
+    """
+    h, w = frame.shape[:2]
+    x0 = int(w * 0.22)
+    x1 = int(w * 0.80)
+    y0 = int(h * 0.36)
+    y1 = int(h * 0.52)
+    if x1 <= x0 or y1 <= y0:
+        return False, 0.0, 0.0
+
+    roi = frame[y0:y1, x0:x1]
+    r = roi[:, :, 0]
+    g = roi[:, :, 1]
+    b = roi[:, :, 2]
+
+    # Blue buttons ("不出"/"提示")
+    blue_mask = (b > 150) & (r < 150) & (g < 200)
+    # Yellow/orange button ("出牌")
+    yellow_mask = (r > 170) & (g > 130) & (b < 130)
+
+    blue_frac = float(blue_mask.mean()) if blue_mask.size else 0.0
+    yellow_frac = float(yellow_mask.mean()) if yellow_mask.size else 0.0
+
+    has_overlay = blue_frac >= 0.04 and yellow_frac >= 0.03
+    return has_overlay, blue_frac, yellow_frac
+
+
 def detect_seat_for_table_card(bbox: Tuple[int, int, int, int], width: int, height: int) -> str:
     x0, y0, x1, y1 = bbox
     cx = (x0 + x1) / 2.0
@@ -995,7 +1026,27 @@ def main() -> None:
                 pending_init = None
 
         by_seat = split_table_by_seat(table_results, frame.shape[1], frame.shape[0])
+        has_prompt_overlay, prompt_blue_frac, prompt_yellow_frac = detect_action_prompt_overlay(frame)
+        if has_prompt_overlay:
+            append_line(
+                detail_log_path,
+                json.dumps(
+                    {
+                        "type": "seat_overlay_skip",
+                        "frame_id": frame_id,
+                        "skip_seats": ["left", "right"],
+                        "reason": "action_prompt_buttons",
+                        "blue_frac": round(prompt_blue_frac, 4),
+                        "yellow_frac": round(prompt_yellow_frac, 4),
+                    },
+                    ensure_ascii=False,
+                ),
+            )
         for seat in SEATS:
+            if has_prompt_overlay and seat in {"left", "right"}:
+                # Skip left/right updates on action-prompt frames to avoid
+                # false signature changes caused by button occlusion.
+                continue
             seat_results = repair_singleton_rank_outlier(by_seat[seat])
             seat_results = repair_low_confidence_by_pattern(seat_results)
             seat_cards = cards_from_results_in_table_order(seat_results)
