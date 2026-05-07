@@ -593,7 +593,9 @@ def detect_card_tops_for_edge(
     dedupe_gap = max(16, scaled(30, img_w))
     expected_step = max(24, scaled(42, img_w))
 
-    y_low = int(img_h * 0.49)
+    # Allow the top visible hand card in tall stacks (e.g. 6-of-a-kind) to enter
+    # candidates; 0.49h was clipping the highest one in some replays.
+    y_low = int(img_h * 0.44)
     y_high = int(img_h * 0.82)
 
     candidates: List[Tuple[Tuple[float, float, float, float], List[int]]] = []
@@ -629,8 +631,11 @@ def detect_card_tops_for_edge(
 
         multi_flag = 1.0 if len(deduped) >= 2 else 0.0
         first_y = deduped[0] if deduped else 10**9
-        # Prefer staircase-like rows (regular gaps) over noisy rows with more starts.
-        key = (multi_flag, regularity, float(len(deduped)), -float(first_y))
+        # Joint score: keep regular staircase preference, but avoid dropping a valid
+        # extra top card in stacked columns (e.g. 6-of-a-kind) when spacing is only
+        # slightly irregular at the very top.
+        stability_score = regularity + 3.0 * float(len(deduped))
+        key = (multi_flag, stability_score, regularity, -float(first_y))
         candidates.append((key, deduped))
 
     if not candidates:

@@ -308,11 +308,12 @@ def split_table_by_seat(results: List[DetectResult], width: int, height: int) ->
         if seat in by_seat:
             by_seat[seat].append(r)
 
-    # Guard against hand-area leakage: self-seat table cards should stay above
-    # the hand top band. This removes false self plays caused by hand glyphs
-    # entering the global table candidate region near its lower boundary.
-    self_y0_max = int(round(height * 0.43))
-    by_seat["self"] = [d for d in by_seat["self"] if d.bbox[1] < self_y0_max]
+    # Guard against hand-area leakage near the lower table boundary.
+    # Side seats and self seat should stay above the hand-top split line.
+    table_hand_split_y = int(round(height * 0.43))
+    by_seat["self"] = [d for d in by_seat["self"] if d.bbox[1] < table_hand_split_y]
+    by_seat["left"] = [d for d in by_seat["left"] if d.bbox[1] < table_hand_split_y]
+    by_seat["right"] = [d for d in by_seat["right"] if d.bbox[1] < table_hand_split_y]
 
     repair_singleton_row_split(by_seat, width, height)
 
