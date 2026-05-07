@@ -120,6 +120,13 @@ TRUMP_BOX_LEFT = (73, 97, 104, 134)
 TRUMP_BOX_RIGHT = (130, 97, 161, 134)
 TRUMP_RANKS = {"2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"}
 DEFAULT_TRUMP_TEMPLATE_DIR = "trump_rank_templates"
+DEFAULT_NEGATIVE_TEMPLATE_DIR = "negative_templates"
+
+# Negative badge seeds: known "级" overlay fragment that causes false table hits.
+# entry is (image_path, x0, y0, x1, y1) in current replay coordinates.
+NEGATIVE_BBOX_SEEDS = [
+    ("replay/raw/frame_000063.png", 591, 231, 619, 258),
+]
 
 
 @dataclass
@@ -382,6 +389,52 @@ def load_templates(template_dir: Path) -> Dict[str, List[np.ndarray]]:
         mask = normalize_mask(mask)
         templates[rank].append(mask)
     return dict(templates)
+
+
+def ensure_negative_templates(template_dir: Path) -> None:
+    template_dir.mkdir(parents=True, exist_ok=True)
+    if any(template_dir.glob("*.png")):
+        return
+
+    count = 0
+    for img_path, x0, y0, x1, y1 in NEGATIVE_BBOX_SEEDS:
+        p = Path(img_path)
+        if not p.exists():
+            continue
+        rgb = load_rgb(p)
+        h, w = rgb.shape[:2]
+        xx0 = max(0, min(w, x0))
+        yy0 = max(0, min(h, y0))
+        xx1 = max(0, min(w, x1))
+        yy1 = max(0, min(h, y1))
+        if xx1 <= xx0 or yy1 <= yy0:
+            continue
+        fg = extract_foreground_mask(rgb[yy0:yy1, xx0:xx1])
+        if fg is None:
+            continue
+        count += 1
+        save_mask(template_dir / f"NEG_BADGE_{count}.png", fg)
+
+
+def load_negative_templates(template_dir: Path) -> List[np.ndarray]:
+    out: List[np.ndarray] = []
+    if not template_dir.exists():
+        return out
+    for p in sorted(template_dir.glob("*.png")):
+        arr = np.array(Image.open(p).convert("L"))
+        mask = normalize_mask(arr > 127)
+        out.append(mask)
+    return out
+
+
+def negative_template_score(crop_rgb: np.ndarray, negative_templates: List[np.ndarray]) -> float:
+    if not negative_templates:
+        return 0.0
+    fg = extract_foreground_mask(crop_rgb)
+    if fg is None:
+        return 0.0
+    feat = normalize_mask(fg)
+    return float(max(iou_score(feat, tpl) for tpl in negative_templates))
 
 
 def extract_trump_digit_mask(crop_rgb: np.ndarray) -> np.ndarray | None:
@@ -824,6 +877,10 @@ def table_context_ok(
         return True
     if score >= 0.82 and ctx_white_top >= 0.52:
         return True
+    # Fallback for mild button occlusion: slightly lower score can still be
+    # trustworthy when top-row white context is very strong.
+    if score >= 0.80 and ctx_white_top >= 0.60:
+        return True
     return False
 
 
@@ -875,7 +932,11 @@ def mark_wildcards(
 
 
 def detect_table_ranks(
-    img: np.ndarray, templates: Dict[str, List[np.ndarray]], min_score: float = 0.40
+    img: np.ndarray,
+    templates: Dict[str, List[np.ndarray]],
+    min_score: float = 0.55,
+    negative_templates: List[np.ndarray] | None = None,
+    negative_min_score: float = 0.86,
 ) -> List[DetectResult]:
     h, w = img.shape[:2]
     text = build_text_mask_near_cards(img)
@@ -1446,6 +1507,18 @@ def detect_table_ranks(
             continue
         final.append(item)
     final.sort(key=lambda x: (x.bbox[1], x.bbox[0]))
+
+    negatives = negative_templates or []
+    if negatives:
+        filtered: List[DetectResult] = []
+        for item in final:
+            x0, y0, x1, y1 = item.bbox
+            score = negative_template_score(img[y0:y1, x0:x1], negatives)
+            if score >= negative_min_score:
+                continue
+            filtered.append(item)
+        final = filtered
+
     return final
 
 
@@ -1619,6 +1692,17 @@ def parse_args() -> argparse.Namespace:
         default=0.75,
         help="Min confidence for automatic trump indicator recognition.",
     )
+    parser.add_argument(
+        "--negative-templates",
+        default=DEFAULT_NEGATIVE_TEMPLATE_DIR,
+        help="Negative template directory used to reject known false overlays.",
+    )
+    parser.add_argument(
+        "--negative-min-score",
+        type=float,
+        default=0.86,
+        help="Min negative-template IoU to reject a table candidate.",
+    )
     parser.add_argument("--debug-out", default="", help="Optional output path for debug visualization.")
     return parser.parse_args()
 
@@ -1629,6 +1713,7 @@ def main() -> None:
     template_dir = Path(args.templates)
     bootstrap_ref = Path(args.bootstrap_ref)
     trump_template_dir = Path(args.trump_templates)
+    negative_template_dir = Path(args.negative_templates)
 
     if not image_path.exists():
         raise FileNotFoundError(f"Image not found: {image_path}")
@@ -1642,6 +1727,8 @@ def main() -> None:
     templates = load_templates(template_dir)
     if not templates:
         raise RuntimeError("No templates loaded. Check template directory.")
+    ensure_negative_templates(negative_template_dir)
+    negative_templates = load_negative_templates(negative_template_dir)
 
     img = load_rgb(image_path)
     trump_rank = normalize_rank_text(args.trump_rank) if args.trump_rank else None
@@ -1657,7 +1744,15 @@ def main() -> None:
 
     results = mark_wildcards(img, detect_hand_ranks(img, templates), mode="hand", trump_rank=trump_rank)
     table_results = mark_wildcards(
-        img, detect_table_ranks(img, templates), mode="table", trump_rank=trump_rank
+        img,
+        detect_table_ranks(
+            img,
+            templates,
+            negative_templates=negative_templates,
+            negative_min_score=args.negative_min_score,
+        ),
+        mode="table",
+        trump_rank=trump_rank,
     )
 
     hand_ranks = [r.rank for r in results]

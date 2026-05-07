@@ -28,14 +28,17 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageGrab
 
 from recognize_card_ranks import (
+    DEFAULT_NEGATIVE_TEMPLATE_DIR,
     DEFAULT_TRUMP_TEMPLATE_DIR,
     DetectResult,
     TRUMP_RANKS,
     detect_hand_ranks,
     detect_trump_rank,
     detect_table_ranks,
+    ensure_negative_templates,
     ensure_trump_templates,
     ensure_templates,
+    load_negative_templates,
     load_templates,
     load_trump_templates,
     mark_wildcards,
@@ -153,6 +156,36 @@ def cards_rank_signature(cards: List[CardItem]) -> str:
     return " ".join(c.rank for c in cards)
 
 
+def merge_wildcard_flags_from_current(
+    snapshot_cards: List[CardItem], current_cards: List[CardItem], trump_rank: str
+) -> List[CardItem]:
+    """
+    Keep the frozen rank snapshot, but refresh wildcard markers from current frame.
+
+    This is used for init_hand emission: snapshot may be frozen before trump rank is
+    ready, yet wildcard metadata must be updated once trump becomes available.
+    """
+    trump_norm = normalize_rank_text(trump_rank) if trump_rank else ""
+    if not trump_norm:
+        return [CardItem(rank=c.rank, wildcard=False) for c in snapshot_cards]
+
+    current_wc = sum(
+        1
+        for c in current_cards
+        if c.wildcard and normalize_rank_text(c.rank) == trump_norm
+    )
+
+    out: List[CardItem] = []
+    remaining_wc = current_wc
+    for c in snapshot_cards:
+        is_trump = normalize_rank_text(c.rank) == trump_norm
+        is_wc = is_trump and remaining_wc > 0
+        if is_wc:
+            remaining_wc -= 1
+        out.append(CardItem(rank=c.rank, wildcard=is_wc))
+    return out
+
+
 def mean_confidence(results: Iterable[DetectResult]) -> float:
     values = [r.score for r in results]
     return float(sum(values) / len(values)) if values else 0.0
@@ -163,14 +196,16 @@ def detect_seat_for_table_card(bbox: Tuple[int, int, int, int], width: int, heig
     cx = (x0 + x1) / 2.0
     cy = (y0 + y1) / 2.0
 
-    top_y_max = height * 0.34
+    # Keep top boundary a bit lower (in screen coordinates) to absorb
+    # top-seat rank+level overlays (e.g. "Q" with "级") that may extend down.
+    top_y_max = height * 0.36
     if cx < width * 0.30 and cy < height * 0.72:
         return "left"
     if cx > width * 0.70 and cy < height * 0.72:
         return "right"
     if cy < top_y_max:
         return "top"
-    if width * 0.30 <= cx <= width * 0.70 and cy < height * 0.72:
+    if width * 0.30 <= cx <= width * 0.70 and top_y_max <= cy < height * 0.72:
         return "self"
     return "unknown"
 
@@ -665,6 +700,17 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_TRUMP_TEMPLATE_DIR,
         help="Trump indicator template directory (pre-cropped templates).",
     )
+    p.add_argument(
+        "--negative-templates",
+        default=DEFAULT_NEGATIVE_TEMPLATE_DIR,
+        help="Negative template directory used to reject known false overlays.",
+    )
+    p.add_argument(
+        "--negative-min-score",
+        type=float,
+        default=0.86,
+        help="Min negative-template IoU to reject a table candidate.",
+    )
     p.add_argument("--bootstrap-ref", default="card1.png", help="Bootstrap reference image.")
     p.add_argument("--trump-rank", default="", help="Optional trump rank override: 2-10,J,Q,K,A.")
     p.add_argument(
@@ -744,6 +790,9 @@ def main() -> None:
     if not templates:
         raise RuntimeError("No templates loaded.")
     trump_template_dir = Path(args.trump_templates)
+    negative_template_dir = Path(args.negative_templates)
+    ensure_negative_templates(negative_template_dir)
+    negative_templates = load_negative_templates(negative_template_dir)
     jsonl_path = None if args.jsonl == "-" else Path(args.jsonl)
     save_frame_dir = Path(args.save_frame_dir) if args.save_frame_dir else None
     save_debug_dir = Path(args.save_debug_dir) if args.save_debug_dir else None
@@ -850,7 +899,15 @@ def main() -> None:
             frame, detect_hand_ranks(frame, templates), mode="hand", trump_rank=trump_rank
         )
         table_results = mark_wildcards(
-            frame, detect_table_ranks(frame, templates), mode="table", trump_rank=trump_rank
+            frame,
+            detect_table_ranks(
+                frame,
+                templates,
+                negative_templates=negative_templates,
+                negative_min_score=args.negative_min_score,
+            ),
+            mode="table",
+            trump_rank=trump_rank,
         )
         if save_debug_dir is not None:
             draw_debug_split_sources(
@@ -926,8 +983,12 @@ def main() -> None:
                 pending_init.trump_rank = trump_rank or ""
                 if cards_rank_signature(pending_init.cards) == cards_rank_signature(hand_cards):
                     pending_init.cards = hand_cards
-                    pending_init.signature = hand_sig
-                    pending_init.confidence = mean_confidence(hand_results)
+                if trump_ready:
+                    pending_init.cards = merge_wildcard_flags_from_current(
+                        pending_init.cards, hand_cards, trump_rank or ""
+                    )
+                pending_init.signature = cards_signature(pending_init.cards)
+                pending_init.confidence = mean_confidence(hand_results)
                 emit_with_ids(pending_init)
                 init_hand_done = True
                 hand_latch.mark_emitted("self", pending_init.signature)

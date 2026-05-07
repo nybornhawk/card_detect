@@ -749,15 +749,22 @@ wildcard_probe_window(bbox, img_w, img_h, mode)
 
 ### 为什么 init_hand 需要刷新红配
 
-`init_hand` 可能先稳定，但主牌等级稍后才识别出来。为了避免手牌冻结时没有红配标记，事件发出前会检查当前手牌 rank 列表是否和冻结快照一致：
+`init_hand` 可能先稳定，但主牌等级稍后才识别出来。为了避免手牌冻结时没有红配标记，发事件前采用“两段更新”：
+
+1. 如果当前手牌 rank 列表和冻结快照一致，直接用当前 `hand_cards` 覆盖快照（rank + wildcard 一起更新）。
+2. 不管 rank 列表是否一致，只要 `trump_rank` 已就绪，都要把当前帧的红配数量回填到冻结快照里，再生成最终 signature。
 
 ```python
 if cards_rank_signature(pending_init.cards) == cards_rank_signature(hand_cards):
     pending_init.cards = hand_cards
-    pending_init.signature = hand_sig
+if trump_ready:
+    pending_init.cards = merge_wildcard_flags_from_current(
+        pending_init.cards, hand_cards, trump_rank or ""
+    )
+pending_init.signature = cards_signature(pending_init.cards)
 ```
 
-这样等 `trump_rank` 准备好后，`3*`、`6*`、`Q*` 这类红配标记可以补进去。
+这样即使 `pending_init` 冻结得比较早，等 `trump_rank` 准备好后，`3*`、`6*`、`Q*` 这类红配标记也一定会补进最终发出的 `init_hand` 事件。
 
 ## 16. 玩家分区
 
