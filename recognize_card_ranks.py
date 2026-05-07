@@ -596,8 +596,7 @@ def detect_card_tops_for_edge(
     y_low = int(img_h * 0.49)
     y_high = int(img_h * 0.82)
 
-    best_key = None
-    best_starts: List[int] = []
+    candidates: List[Tuple[Tuple[float, float, float, float], List[int]]] = []
     for off in offsets:
         x0 = min(img_w - 1, edge_x + off)
         x1 = min(img_w, x0 + strip_w)
@@ -628,12 +627,16 @@ def detect_card_tops_for_edge(
         else:
             regularity = 0.0
 
+        multi_flag = 1.0 if len(deduped) >= 2 else 0.0
         first_y = deduped[0] if deduped else 10**9
-        key = (len(deduped), regularity, -first_y)
-        if best_key is None or key > best_key:
-            best_key = key
-            best_starts = deduped
+        # Prefer staircase-like rows (regular gaps) over noisy rows with more starts.
+        key = (multi_flag, regularity, float(len(deduped)), -float(first_y))
+        candidates.append((key, deduped))
 
+    if not candidates:
+        return []
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    best_starts = candidates[0][1]
     return best_starts
 
 
