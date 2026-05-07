@@ -882,6 +882,23 @@ class StableLatch:
 
 所以一个出牌至少要连续 3 帧稳定识别，才会输出 `play`。
 
+### 按钮遮挡门控（left/right）
+
+在“出牌提示”阶段，画面中央会出现 `不出 / 提示 / 出牌` 三个按钮。  
+这些按钮会遮挡 `left/right` 的出牌区域，导致同一手牌短暂变成更短 signature（例如 `10 J Q K A` 被遮挡成 `J Q K A`）。
+
+当前事件层在每帧先做一个按钮覆盖检测（中心 ROI 的蓝色按钮 + 黄橙按钮占比）：
+
+```python
+has_overlay, blue_frac, yellow_frac = detect_action_prompt_overlay(frame)
+```
+
+当 `has_overlay=True` 时：
+
+- 当帧跳过 `left/right` 的 `play/clear` 更新；
+- `self/top` 继续正常更新；
+- 详细日志会写入 `seat_overlay_skip`，包含 `blue_frac/yellow_frac`，便于复盘。
+
 ### signature
 
 签名是事件去重的核心：
@@ -1095,6 +1112,21 @@ for seat, items in by.items():
 - `mark_wildcards()`
 - `yellow_heart_score()`
 - `wildcard_probe_window()`
+
+### left/right 在提示按钮帧误发新事件
+
+典型现象：
+
+```text
+前一帧 right: 10 J Q K A
+后一帧变成 right: J Q K A（仅因按钮遮挡）
+```
+
+优先看：
+
+- 误事件帧是否出现了 `不出 / 提示 / 出牌` 按钮；
+- detail log 是否有 `seat_overlay_skip`（对应帧会跳过 left/right 更新）；
+- 如果仍发出误事件，检查 `detect_action_prompt_overlay()` 的 ROI 和阈值。
 
 ## 22. 如何新增普通牌模板
 
