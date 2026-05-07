@@ -17,6 +17,8 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import subprocess
+import sys
 import time
 from collections import Counter
 from dataclasses import asdict, dataclass
@@ -676,7 +678,12 @@ def append_line(path: Path | None, line: str) -> None:
         f.write(line + "\n")
 
 
-def emit_event(event: Event, jsonl_path: Path | None, detail_log_path: Path | None) -> None:
+def emit_event(
+    event: Event,
+    jsonl_path: Path | None,
+    detail_log_path: Path | None,
+    simple_log_path: Path | None,
+) -> None:
     payload = {
         "ts": event.ts,
         "frame_id": event.frame_id,
@@ -697,11 +704,15 @@ def emit_event(event: Event, jsonl_path: Path | None, detail_log_path: Path | No
     # Console stays concise:
     # - init_hand: include trump rank
     # - play: keep original player/signature only
+    concise_line = ""
     if event.type == "init_hand":
         trump_text = event.trump_rank if event.trump_rank else "?"
-        print(f"{event.player}\t{event.signature}\ttrump={trump_text}", flush=True)
+        concise_line = f"{event.player}\t{event.signature}\ttrump={trump_text}"
     elif event.type == "play":
-        print(f"{event.player}\t{event.signature}", flush=True)
+        concise_line = f"{event.player}\t{event.signature}"
+    if concise_line:
+        print(concise_line, flush=True)
+        append_line(simple_log_path, concise_line)
 
 
 def parse_bbox(text: str) -> Tuple[int, int, int, int]:
@@ -721,6 +732,19 @@ def frame_paths_from_dir(frame_dir: Path) -> List[Path]:
         paths.extend(Path(x) for x in glob.glob(str(frame_dir / p)))
     paths = sorted(paths)
     return paths
+
+
+def clear_replay_pngs() -> None:
+    """Remove previous PNG artifacts under replay/debug and replay/raw."""
+    targets = [Path("replay/debug"), Path("replay/raw")]
+    for d in targets:
+        if not d.exists():
+            continue
+        for p in d.glob("*.png"):
+            try:
+                p.unlink()
+            except FileNotFoundError:
+                continue
 
 
 def parse_args() -> argparse.Namespace:
@@ -791,6 +815,11 @@ def parse_args() -> argparse.Namespace:
         default="detail_log.txt",
         help="Detailed event log filename/path. Use '-' to disable.",
     )
+    p.add_argument(
+        "--simple-log",
+        default="replay/debug/simple_log.txt",
+        help="Concise console-like log path. Use '-' to disable.",
+    )
     p.add_argument("--bbox", default="", help="Optional capture bbox: left,top,right,bottom.")
     p.add_argument("--frame-dir", default="", help="Offline mode: read frames from directory.")
     p.add_argument(
@@ -809,6 +838,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    clear_replay_pngs()
     template_dir = Path(args.templates)
     bootstrap_ref = Path(args.bootstrap_ref)
     if not bootstrap_ref.exists() and not template_dir.exists():
@@ -835,6 +865,16 @@ def main() -> None:
         else:
             detail_dir = save_debug_dir or save_frame_dir or (jsonl_path.parent if jsonl_path else Path("."))
             detail_log_path = detail_dir / detail_log_name.name
+    simple_log_path: Path | None = None
+    if args.simple_log != "-":
+        simple_log_path = Path(args.simple_log)
+    if detail_log_path is not None:
+        detail_log_path.parent.mkdir(parents=True, exist_ok=True)
+        detail_log_path.write_text("", encoding="utf-8")
+    if simple_log_path is not None:
+        simple_log_path.parent.mkdir(parents=True, exist_ok=True)
+        simple_log_path.write_text("", encoding="utf-8")
+
     trump_templates: Dict[str, List[np.ndarray]] = {}
     trump_rank = normalize_rank_text(args.trump_rank) if args.trump_rank else None
     if trump_rank is not None and trump_rank not in TRUMP_RANKS:
@@ -861,6 +901,10 @@ def main() -> None:
         save_debug_dir.mkdir(parents=True, exist_ok=True)
     if detail_log_path is not None:
         detail_log_path.parent.mkdir(parents=True, exist_ok=True)
+    if simple_log_path is not None:
+        simple_log_path.parent.mkdir(parents=True, exist_ok=True)
+        cmd = "python " + subprocess.list2cmdline(sys.argv)
+        append_line(simple_log_path, f"# cmd: {cmd}")
 
     # init_hand should keep at least one-frame debounce even when --stable-frames=1.
     hand_latch = StableLatch(["self"], max(2, args.stable_frames))
@@ -872,6 +916,8 @@ def main() -> None:
     trump_delay_frames = int(round(max(0.0, args.trump_detect_delay_sec) * max(0.1, args.fps)))
     init_hand_done = False
     pending_init: Event | None = None
+    pending_init_frame: np.ndarray | None = None
+    pending_init_hand_base_results: List[DetectResult] | None = None
     frame_id = 0
     event_id = 0
 
@@ -891,7 +937,7 @@ def main() -> None:
             frame_event_idx += 1
             event.event_id = event_id
             event.frame_event_idx = frame_event_idx
-            emit_event(event, jsonl_path, detail_log_path)
+            emit_event(event, jsonl_path, detail_log_path, simple_log_path)
 
         if args.max_frames > 0 and frame_id >= args.max_frames:
             break
@@ -926,9 +972,8 @@ def main() -> None:
                 ):
                     trump_rank = detected_rank
 
-        hand_results = mark_wildcards(
-            frame, detect_hand_ranks(frame, templates), mode="hand", trump_rank=trump_rank
-        )
+        hand_base_results = detect_hand_ranks(frame, templates)
+        hand_results = mark_wildcards(frame, hand_base_results, mode="hand", trump_rank=trump_rank)
         table_results = mark_wildcards(
             frame,
             detect_table_ranks(
@@ -982,6 +1027,8 @@ def main() -> None:
                     trump_rank=trump_rank or "",
                     hand_snapshot_frame_id=frame_id,
                 )
+                pending_init_frame = frame.copy()
+                pending_init_hand_base_results = list(hand_base_results)
 
         if not init_hand_done and pending_init is not None:
             # Wait until UI settles and trump rank is reliable enough to attach.
@@ -1015,15 +1062,33 @@ def main() -> None:
                 if cards_rank_signature(pending_init.cards) == cards_rank_signature(hand_cards):
                     pending_init.cards = hand_cards
                 if trump_ready:
-                    pending_init.cards = merge_wildcard_flags_from_current(
-                        pending_init.cards, hand_cards, trump_rank or ""
-                    )
+                    # Prefer recomputing wildcard flags on the frozen snapshot frame.
+                    # This avoids losing wildcard count when current frame is partially occluded.
+                    snapshot_cards: List[CardItem] | None = None
+                    if pending_init_frame is not None and pending_init_hand_base_results is not None:
+                        snap_marked = mark_wildcards(
+                            pending_init_frame,
+                            pending_init_hand_base_results,
+                            mode="hand",
+                            trump_rank=trump_rank,
+                        )
+                        snapshot_cards = cards_from_results(snap_marked)
+                    if snapshot_cards is not None and (
+                        cards_rank_signature(snapshot_cards) == cards_rank_signature(pending_init.cards)
+                    ):
+                        pending_init.cards = snapshot_cards
+                    else:
+                        pending_init.cards = merge_wildcard_flags_from_current(
+                            pending_init.cards, hand_cards, trump_rank or ""
+                        )
                 pending_init.signature = cards_signature(pending_init.cards)
                 pending_init.confidence = mean_confidence(hand_results)
                 emit_with_ids(pending_init)
                 init_hand_done = True
                 hand_latch.mark_emitted("self", pending_init.signature)
                 pending_init = None
+                pending_init_frame = None
+                pending_init_hand_base_results = None
 
         by_seat = split_table_by_seat(table_results, frame.shape[1], frame.shape[0])
         has_prompt_overlay, prompt_blue_frac, prompt_yellow_frac = detect_action_prompt_overlay(frame)
