@@ -1106,7 +1106,7 @@ def main() -> None:
                     {
                         "type": "seat_overlay_skip",
                         "frame_id": frame_id,
-                        "skip_seats": ["left", "right"],
+                        "skip_seats": ["left", "top", "right", "self"],
                         "reason": "action_prompt_buttons",
                         "blue_frac": round(prompt_blue_frac, 4),
                         "yellow_frac": round(prompt_yellow_frac, 4),
@@ -1115,9 +1115,9 @@ def main() -> None:
                 ),
             )
         for seat in SEATS:
-            if has_prompt_overlay and seat in {"left", "right"}:
-                # Skip left/right updates on action-prompt frames to avoid
-                # false signature changes caused by button occlusion.
+            if has_prompt_overlay:
+                # Skip all seats on action-prompt frames to avoid
+                # transient signature changes caused by button/animation occlusion.
                 continue
             seat_results = repair_singleton_rank_outlier(by_seat[seat])
             seat_results = repair_low_confidence_by_pattern(seat_results)
