@@ -1487,10 +1487,12 @@ text = suppress_right_jiabei_button(text, img)
 text = suppress_thin_horizontal_bridges(text)
 ```
 
-`suppress_action_prompt_buttons()` identifies center action buttons by:
-- center ROI (screen middle lane);
-- blue/yellow color masks (for `不出/提示/出牌` styles);
-- connected-component filtering with button-like size/area constraints.
+`suppress_action_prompt_buttons()` now uses a stricter two-stage strategy:
+- stage A (preferred): fixed center slots + tighter color gates  
+  - 3-button layout: `不出 / 提示 / 出牌`  
+  - 2-button layout: `提示 / 出牌` (animation variant)  
+  - each slot must pass minimum color fraction + geometry checks before masking;
+- stage B (fallback): connected-component filtering with button-like size/area constraints.
 
 Comment meaning:
 - “Keep only button-like connected components in the center lane” means:
@@ -1505,7 +1507,23 @@ File:
 - prevents overlay-to-card merging earlier (at mask level), instead of trying to recover later;
 - fixed regression case: `frame_000209.png` where left play `10 10 10 J J J` should still be emitted even with overlay visible.
 
-### 4) Hand wildcard order correction
+### 4) 2026-05-09 tighten update (button false positives)
+
+Background:
+- in some frames, button colors + glow + animation edges formed giant merged blobs in mask space;
+- this caused occasional false plays like `self: 3` or `self: 6` from button strokes.
+
+Fixes:
+- tighten blue/yellow thresholds to reduce bridge pixels;
+- prioritize slot-based masking (layout-aware), so merged giant components do not block removal;
+- add explicit support for the 2-button variant (`提示 + 出牌`).
+
+Verified regressions:
+- `frame_000114`: removed false `self: 3`;
+- `frame_000127`: removed false `self: 6`;
+- `frame_000146` / `frame_000180`: overlay still suppressed, no new seat-side button misfires.
+
+### 5) Hand wildcard order correction
 
 For hand cards, wildcard marking must happen before column smoothing:
 

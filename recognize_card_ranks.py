@@ -851,48 +851,103 @@ def suppress_action_prompt_buttons(mask: np.ndarray, img: np.ndarray) -> np.ndar
     g = img[:, :, 1]
     b = img[:, :, 2]
 
-    roi = np.zeros_like(out, dtype=bool)
-    x0 = int(w * 0.22)
-    x1 = int(w * 0.80)
     y0 = int(h * 0.34)
     y1 = int(h * 0.54)
-    roi[y0:y1, x0:x1] = True
-
-    # Blue buttons ("不出/提示")
-    blue = (b > 120) & (r < 170) & (g < 220)
-    # Yellow button ("出牌")
-    yellow = (r > 165) & (g > 115) & (b < 150)
-    btn = (blue | yellow) & roi
-
-    labels, n = ndi.label(btn)
-    if n <= 0:
+    if y1 <= y0:
         return ensure_uint8_binary(out)
-    objects = ndi.find_objects(labels)
 
-    # Keep only button-like connected components in the center lane.
-    for i in range(1, n + 1):
-        sl = objects[i - 1]
-        if sl is None:
-            continue
-        yy0, yy1 = sl[0].start, sl[0].stop
-        xx0, xx1 = sl[1].start, sl[1].stop
-        bw = xx1 - xx0
-        bh = yy1 - yy0
-        area = int((labels[sl] == i).sum())
-        if bw < max(18, scaled(20, w)) or bw > max(160, scaled(190, w)):
-            continue
-        if bh < max(16, scaled(18, w)) or bh > max(90, scaled(95, w)):
-            continue
-        if area < max(180, scaled(250, w)):
-            continue
+    # Tighter color gating so button glow/animation does not bridge all three
+    # buttons into one giant connected component.
+    drb = b.astype(np.int16) - r.astype(np.int16)
+    dgb = b.astype(np.int16) - g.astype(np.int16)
+    drg = r.astype(np.int16) - g.astype(np.int16)
+    blue = (b > 145) & (drb > 25) & (dgb > 5) & (r < 165) & (g < 210)
+    yellow = (r > 185) & (g > 130) & (b < 120) & (drg < 95)
 
-        pad_x = max(2, scaled(3, w))
-        pad_y = max(2, scaled(2, w))
-        sx0 = max(0, xx0 - pad_x)
-        sx1 = min(w, xx1 + pad_x)
-        sy0 = max(0, yy0 - pad_y)
-        sy1 = min(h, yy1 + pad_y)
-        out[sy0:sy1, sx0:sx1] = False
+    pad_x = max(4, scaled(6, w))
+    pad_y = max(3, scaled(4, w))
+    min_w = max(36, scaled(44, w))
+    min_h = max(18, scaled(20, w))
+    min_aspect = 1.2
+
+    def carve_slot(slot_x0: int, slot_x1: int, color_mask: np.ndarray, min_frac: float) -> bool:
+        sx0 = max(0, slot_x0)
+        sx1 = min(w, slot_x1)
+        if sx1 <= sx0:
+            return False
+        sub = color_mask[y0:y1, sx0:sx1]
+        if sub.size == 0:
+            return False
+        if float(sub.mean()) < min_frac:
+            return False
+        ys, xs = np.where(sub)
+        if xs.size == 0:
+            return False
+        bx0 = sx0 + int(xs.min())
+        bx1 = sx0 + int(xs.max()) + 1
+        by0 = y0 + int(ys.min())
+        by1 = y0 + int(ys.max()) + 1
+        bw = bx1 - bx0
+        bh = by1 - by0
+        if bw < min_w or bh < min_h:
+            return False
+        if bw < int(round(min_aspect * bh)):
+            return False
+        rx0 = max(0, bx0 - pad_x)
+        rx1 = min(w, bx1 + pad_x)
+        ry0 = max(0, by0 - pad_y)
+        ry1 = min(h, by1 + pad_y)
+        out[ry0:ry1, rx0:rx1] = False
+        return True
+
+    removed_blue = 0
+    removed_yellow = 0
+    # Left / middle blue buttons: "不出" / "提示"
+    removed_blue += int(carve_slot(int(w * 0.24), int(w * 0.43), blue, min_frac=0.12))
+    removed_blue += int(carve_slot(int(w * 0.42), int(w * 0.61), blue, min_frac=0.12))
+    # Right yellow button: "出牌"
+    removed_yellow += int(carve_slot(int(w * 0.60), int(w * 0.80), yellow, min_frac=0.12))
+
+    # Two-button animation layout fallback ("提示" + "出牌"):
+    # the blue/yellow buttons shift left and no "不出" button is shown.
+    if removed_blue == 0:
+        removed_blue += int(carve_slot(int(w * 0.31), int(w * 0.56), blue, min_frac=0.10))
+    if removed_yellow == 0:
+        removed_yellow += int(carve_slot(int(w * 0.55), int(w * 0.79), yellow, min_frac=0.10))
+
+    removed_any = (removed_blue + removed_yellow) > 0
+
+    if not removed_any:
+        # Fallback for uncommon layouts: still try component filtering, but with
+        # tighter color masks.
+        roi = np.zeros_like(out, dtype=bool)
+        x0 = int(w * 0.22)
+        x1 = int(w * 0.80)
+        roi[y0:y1, x0:x1] = True
+        btn = (blue | yellow) & roi
+        labels, n = ndi.label(btn)
+        if n > 0:
+            objects = ndi.find_objects(labels)
+            for i in range(1, n + 1):
+                sl = objects[i - 1]
+                if sl is None:
+                    continue
+                yy0, yy1 = sl[0].start, sl[0].stop
+                xx0, xx1 = sl[1].start, sl[1].stop
+                bw = xx1 - xx0
+                bh = yy1 - yy0
+                area = int((labels[sl] == i).sum())
+                if bw < max(18, scaled(20, w)) or bw > max(180, scaled(220, w)):
+                    continue
+                if bh < max(16, scaled(18, w)) or bh > max(95, scaled(110, w)):
+                    continue
+                if area < max(180, scaled(250, w)):
+                    continue
+                rx0 = max(0, xx0 - pad_x)
+                rx1 = min(w, xx1 + pad_x)
+                ry0 = max(0, yy0 - pad_y)
+                ry1 = min(h, yy1 + pad_y)
+                out[ry0:ry1, rx0:rx1] = False
 
     return ensure_uint8_binary(out)
 
