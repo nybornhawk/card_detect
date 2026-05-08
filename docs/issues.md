@@ -104,3 +104,66 @@
 
 - `frame_000127` 恢复为：Right = `8 8 8 Q*`。
 - 结论：仅靠 negative template 不能解决“牌+按钮混合大块”；需要“前置抑制 + 裁剪策略升级”。
+
+---
+
+## 3. frame_000043 按钮动画导致 right 从 `Q Q Q 6 6` 变成 `Q Q 6 6`（重复发事件）
+
+### 现象
+
+- `frame_000038` 已发过：Right = `Q Q Q 6 6`。
+- `frame_000043` 在三按钮动画期间又发了：Right = `Q Q 6 6`。
+- 因为 signature 变化，事件层误以为是新出牌，产生重复 `play`。
+
+### 图像证据
+
+1) 两帧按钮槽位与 right 区域对比（可见 43 帧有覆盖动画）：
+
+![frame38 slots](assets/issue_overlay_qdrop_frame38_slots.png)
+![frame43 slots](assets/issue_overlay_qdrop_frame43_slots.png)
+
+2) `frame_000043` 的 table mask 流程分步图：
+
+![frame43 stage build](assets/issue_overlay_qdrop_frame43_stage_build.png)
+![frame43 stage prompt](assets/issue_overlay_qdrop_frame43_stage_prompt.png)
+![frame43 stage bridge](assets/issue_overlay_qdrop_frame43_stage_bridge.png)
+
+### 根因
+
+这次不是“按钮挖空把左侧 `Q` 挖掉了”。
+
+定位结果：
+
+- 左侧 `Q` 连通块在 `build -> prompt -> jiabei -> bridge` 全流程里都还在；
+- 该 crop 的分类结果仍是 `Q`（分数约 `0.796`）；
+- 但在 `table_context_ok()` 被上下文白底门槛卡掉：
+  - 按钮动画污染了 rank 下方区域，`ctx_white_full` 下降；
+  - 侧边位兜底分支使用 `ctx_white_top` 时，原阈值仍略严，导致 `Q` 被拒绝。
+
+因此本质是 **上下文过滤过严**，不是 **前景挖空误删**。
+
+### 修复
+
+文件：`recognize_card_ranks.py`  
+函数：`table_context_ok()`
+
+在“侧边位 + 低排 + 按钮遮挡”兜底中，新增/微调轻度放宽：
+
+```text
+score >= 0.78 and ctx_white_top >= 0.62
+```
+
+目的：仅放行“分类分数够高且上半白底仍然充足”的候选，避免把按钮噪声放进来。
+
+### 验证结果
+
+- `frame_000043` 恢复为 Right = `Q Q Q 6 6`，不再产生短签名重复事件。
+- 回归检查：
+  - `frame_000114`（历史按钮误检 `self:3`）未复发；
+  - `frame_000127`（历史按钮误检 `self:6`）未复发。
+
+结论：  
+按钮相关问题需要分清两类机制：
+1) 挖空阶段是否误删候选；  
+2) 候选存在但被上下文门槛误拒。  
+本问题属于第 2 类。

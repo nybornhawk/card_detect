@@ -347,28 +347,48 @@ flowchart TD
 detect_trump_rank(img, trump_templates, min_score=0.75)
 ```
 
+单框分类细节（`classify_trump_digit`）：
+
+1. `crop_ref_bbox()` 从整图裁出 `TRUMP_BOX_LEFT/RIGHT`；
+2. `extract_trump_digit_mask()` 在小框里提取数字前景（dark/red/blue）；
+3. 保留最大连通域，裁紧，再 `normalize_mask(48x64)`；
+4. 与 `trump_rank_templates/` 全模板做 IoU，取最高分 rank。
+
 重要规则：
 
 - 左右两个主牌框必须识别成同一个 rank。
 - 平均置信度必须超过 `trump_min_score`。
 - 缺模板时会识别失败，比如之前缺 `Q`，这局就一直 `trump_rank=""`。
 
-### 新增主牌模板的做法
+实时事件层还有两道稳态门控（`realtime_card_events.py`）：
 
-以 `Q` 为例：
+- `--trump-detect-delay-sec`：开局延迟若干帧后再读主牌；
+- `--trump-stable-frames`：同一主牌连续命中 N 帧才真正接受。
+
+### 新增主牌模板的做法（标准流程）
+
+以 `4` 为例（本次问题）：
 
 1. 找一帧左上角主牌清楚的图，比如 `replay/raw/frame_000022.png`。
 2. 用 `TRUMP_BOX_LEFT`、`TRUMP_BOX_RIGHT` 裁左右主牌框。
 3. 调用 `extract_trump_digit_mask()` 提取 mask。
-4. 保存为 `trump_rank_templates/Q_1.png`、`Q_2.png`。
+4. 保存为 `trump_rank_templates/4_1.png`、`4_2.png`（可再补 2~4 张变体）。
 5. 复测 `detect_trump_rank()`。
 
-这次已经新增：
+这次新增（2026-05-09）：
 
 ```text
-trump_rank_templates/Q_1.png
-trump_rank_templates/Q_2.png
+trump_rank_templates/4_1.png
+trump_rank_templates/4_2.png
+trump_rank_templates/4_3.png
+trump_rank_templates/4_4.png
 ```
+
+调试建议：
+
+- 若一直识别成同一个错误 rank（例如总是 `8`），先检查是否缺少目标 rank 模板；
+- 用左右框的 top-k IoU 分数对比，确认是“模板缺失”还是“掩码提取失败”；
+- 若左右 rank 不一致，优先看单边小框是否被动画遮挡或颜色漂移。
 
 ## 10. 前景 mask 是什么
 

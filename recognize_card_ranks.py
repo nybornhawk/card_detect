@@ -1057,6 +1057,10 @@ def table_context_ok(
     # trustworthy when top-row white context is very strong.
     if score >= 0.80 and ctx_white_top >= 0.60:
         return True
+    # Additional tolerance for side-seat prompt-overlay frames where only the
+    # lower contextual area is contaminated by button animation.
+    if score >= 0.78 and ctx_white_top >= 0.62:
+        return True
     return False
 
 
