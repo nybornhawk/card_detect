@@ -1364,3 +1364,63 @@ python realtime_card_events.py --frame-dir replay/raw --jsonl - --detail-log - -
 ```
 
 这三个问题覆盖了项目 80% 以上的调试场景。
+
+---
+
+## Design Update (2026-05-08): Action Prompt Overlay Handling
+
+This section supersedes older guidance that said to skip whole frames when the center action prompt is visible.
+
+### 1) Do not skip whole frames anymore
+
+Old behavior:
+- when `detect_action_prompt_overlay(frame)` was true, event logic skipped all seats (or left/right seats in older versions).
+
+New behavior:
+- keep processing the frame normally;
+- log overlay as diagnostic only (`seat_overlay_detected`, `action="mask_only"`);
+- rely on mask-level suppression to remove overlay interference.
+
+File:
+- `realtime_card_events.py`
+
+### 2) Remove button pixels at text-mask stage
+
+In table detection, before connected-component analysis:
+
+```python
+text = build_text_mask_near_cards(img)
+text = suppress_action_prompt_buttons(text, img)
+text = suppress_right_jiabei_button(text, img)
+text = suppress_thin_horizontal_bridges(text)
+```
+
+`suppress_action_prompt_buttons()` identifies center action buttons by:
+- center ROI (screen middle lane);
+- blue/yellow color masks (for `不出/提示/出牌` styles);
+- connected-component filtering with button-like size/area constraints.
+
+Comment meaning:
+- “Keep only button-like connected components in the center lane” means:
+  only components that both (a) lie in the center action lane and (b) match button geometry are removed from the text mask; non-button regions are preserved.
+
+File:
+- `recognize_card_ranks.py`
+
+### 3) Why this is better than frame skipping
+
+- avoids throwing away valid plays during overlay frames;
+- prevents overlay-to-card merging earlier (at mask level), instead of trying to recover later;
+- fixed regression case: `frame_000209.png` where left play `10 10 10 J J J` should still be emitted even with overlay visible.
+
+### 4) Hand wildcard order correction
+
+For hand cards, wildcard marking must happen before column smoothing:
+
+```text
+detect_hand_ranks -> mark_wildcards -> smooth_column_predictions
+```
+
+And smoothing rules must not rewrite `is_wildcard=True` cards.
+
+This prevents converting a true trump wildcard card (e.g. `8*`) into another rank by column heuristics.

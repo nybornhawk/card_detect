@@ -1079,6 +1079,9 @@ def detect_table_ranks(
     y_max = int(h * 0.46)
     x_min = int(w * 0.08)
     x_max = int(w * 0.92)
+    top_center_joker_y_max = int(h * 0.36)
+    top_center_joker_x_min = int(w * 0.36)
+    top_center_joker_x_max = int(w * 0.64)
 
     components: List[Tuple[int, int, int, int, int, int, int, int]] = []
     for i in range(1, n + 1):
@@ -1550,7 +1553,32 @@ def detect_table_ranks(
         # Rank text on a real table card should be accompanied by enough white card background
         # to its right/bottom. This removes false hits on center UI texts/countdown badges.
         if not table_context_ok(img, xx0, yy0, xx1, yy1, score, strict_min_white=0.45):
-            continue
+            # Top-center vertical JOKER can be split into narrow fragments that still
+            # classify well as JOKER, but fail full-context white checks.
+            # Allow only high-confidence joker-like fragments in top-center lane.
+            is_joker_rank = rank in {"BLACK_JOKER", "RED_JOKER", "JOKER"}
+            bw0 = xx1 - xx0
+            bh0 = yy1 - yy0
+            cx0 = (xx0 + xx1) / 2.0
+            if not is_joker_rank:
+                continue
+            if score < 0.72:
+                continue
+            if not (yy0 <= top_center_joker_y_max and top_center_joker_x_min <= cx0 <= top_center_joker_x_max):
+                continue
+            if bw0 > max(20, scaled(22, w)):
+                continue
+            if bh0 < max(24, scaled(26, w)):
+                continue
+            if (bh0 / max(1, bw0)) < 1.8:
+                continue
+
+            ctx_x1 = min(w, xx1 + scaled(26, w))
+            ctx_top = white_card_fraction(img[yy0:yy1, xx0:ctx_x1])
+            if ctx_top < 0.50:
+                continue
+            if joker_template_score(img[yy0:yy1, xx0:xx1], templates) < 0.52:
+                continue
 
         out.append(DetectResult(rank=rank, score=score, bbox=(xx0, yy0, xx1, yy1)))
 
