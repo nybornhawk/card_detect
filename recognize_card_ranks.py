@@ -92,13 +92,6 @@ C5_START_SEEDS = [
     ("JOKER", 356, 513),
 ]
 
-# Extra Ace seeds from a clean replay frame where A was previously confused as 4.
-# bbox-seed is (rank, x0, y0, x1, y1) in REFERENCE_W/REFERENCE_H coordinates.
-REPLAY_FRAME14_BBOX_SEEDS = [
-    ("A", 599, 168, 624, 197),  # top seat: 10 J Q K A
-    ("A", 790, 240, 814, 269),  # right seat: A 2 3 4 5
-]
-
 # Ensure these ranks exist in templates.
 REQUIRED_RANKS = {"2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A", "JOKER"}
 
@@ -114,19 +107,16 @@ MIN_TEMPLATE_TARGETS = {
     "JOKER": 6,
 }
 
-# Trump indicator (top-left "我方/对方" number) crops in REFERENCE coordinates.
-# We classify this number and use it to gate wildcard ("红配牌") detection.
+# Trump indicator (top-left team number) crops in REFERENCE coordinates.
+# We classify this number and use it to gate wildcard detection.
 TRUMP_BOX_LEFT = (73, 97, 104, 134)
 TRUMP_BOX_RIGHT = (130, 97, 161, 134)
 TRUMP_RANKS = {"2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"}
 DEFAULT_TRUMP_TEMPLATE_DIR = "trump_rank_templates"
 DEFAULT_NEGATIVE_TEMPLATE_DIR = "negative_templates"
 
-# Negative badge seeds: known "级" overlay fragment that causes false table hits.
-# entry is (image_path, x0, y0, x1, y1) in current replay coordinates.
-NEGATIVE_BBOX_SEEDS = [
-    ("replay/raw/frame_000063.png", 591, 231, 619, 258),
-]
+# Negative badge seeds for known non-card overlays.
+NEGATIVE_BBOX_SEEDS: List[Tuple[str, int, int, int, int]] = []
 
 
 @dataclass
@@ -360,14 +350,6 @@ def ensure_templates(template_dir: Path, bootstrap_ref: Path) -> None:
         bbox_seeds=[],
         min_targets=MIN_TEMPLATE_TARGETS,
     )
-    append_templates_from_image(
-        reference_image=Path("replay/raw/frame_000014.png"),
-        template_dir=template_dir,
-        start_seeds=[],
-        bbox_seeds=REPLAY_FRAME14_BBOX_SEEDS,
-        min_targets=MIN_TEMPLATE_TARGETS,
-    )
-
     # If required ranks are still missing, we keep running, but this helps diagnose issues.
     counts = template_rank_counts(template_dir)
     missing = sorted([r for r in REQUIRED_RANKS if counts.get(r, 0) == 0])
@@ -752,7 +734,7 @@ def build_text_mask_near_cards(img: np.ndarray) -> np.ndarray:
     text = (black | red) & card_zone
     text = ndi.binary_opening(text, structure=np.ones((2, 2)))
     text = ndi.binary_closing(text, structure=np.ones((2, 2)))
-    text = ndi.binary_fill_holes(text)
+    # text = ndi.binary_fill_holes(text)
     return text
 
 
@@ -782,6 +764,70 @@ def white_card_fraction(crop_rgb: np.ndarray) -> float:
     b = crop_rgb[:, :, 2]
     white = (r > 205) & (g > 205) & (b > 205)
     return float(white.mean()) if white.size else 0.0
+
+
+def suppress_right_jiabei_button(mask: np.ndarray, img: np.ndarray) -> np.ndarray:
+    """
+    Remove right-side "jiabei" action button pixels from table text mask.
+
+    This is a pre-CC cleanup step: the button may touch side-seat rank glyphs
+    during animations and create oversized merged components.
+    """
+    out = ensure_uint8_binary(mask).astype(bool)
+    if out.sum() == 0:
+        return ensure_uint8_binary(out)
+
+    h, w = img.shape[:2]
+    r = img[:, :, 0]
+    g = img[:, :, 1]
+    b = img[:, :, 2]
+
+    # Orange/yellow button body on right side.
+    orange = (
+        (r > 170)
+        & (g > 95)
+        & (b < 150)
+        & ((r - g) > -8)
+        & ((r - b) > 45)
+    )
+    lane = np.zeros_like(orange, dtype=bool)
+    x0_lane = int(w * 0.84)
+    y0_lane = int(h * 0.20)
+    y1_lane = int(h * 0.50)
+    lane[y0_lane:y1_lane, x0_lane:w] = True
+    orange &= lane
+
+    labels, n = ndi.label(orange)
+    if n <= 0:
+        return ensure_uint8_binary(out)
+    objects = ndi.find_objects(labels)
+
+    white = (r > 210) & (g > 210) & (b > 210)
+    for i in range(1, n + 1):
+        sl = objects[i - 1]
+        if sl is None:
+            continue
+        yy0, yy1 = sl[0].start, sl[0].stop
+        xx0, xx1 = sl[1].start, sl[1].stop
+        bw = xx1 - xx0
+        bh = yy1 - yy0
+        area = int((labels[sl] == i).sum())
+        if bw < 14 or bw > 42 or bh < 22 or bh > 80 or area < 130:
+            continue
+
+        # "jiabei" button body usually contains plenty of white text strokes.
+        white_frac = float(white[yy0:yy1, xx0:xx1].mean()) if (yy1 > yy0 and xx1 > xx0) else 0.0
+        if white_frac < 0.07:
+            continue
+
+        pad = max(2, scaled(2, w))
+        sx0 = max(0, xx0 - pad)
+        sx1 = min(w, xx1 + pad)
+        sy0 = max(0, yy0 - pad)
+        sy1 = min(h, yy1 + pad)
+        out[sy0:sy1, sx0:sx1] = False
+
+    return ensure_uint8_binary(out)
 
 
 def suppress_thin_horizontal_bridges(mask: np.ndarray) -> np.ndarray:
@@ -948,6 +994,7 @@ def detect_table_ranks(
 ) -> List[DetectResult]:
     h, w = img.shape[:2]
     text = build_text_mask_near_cards(img)
+    text = suppress_right_jiabei_button(text, img)
     text = suppress_thin_horizontal_bridges(text)
 
     labels, n = ndi.label(text)
@@ -1343,21 +1390,43 @@ def detect_table_ranks(
         yy1 = min(h, y1 + pad)
 
         if is_oversized_rank_merge:
-            # Use a compact top-left crop; merged blobs often carry extra pixels
-            # on the right/down side due transient animation overlays.
-            rank_crop_w = max(min_bw, int(round(max_bw * 0.56)))
+            # Use compact top-left crops with a few candidate widths.
+            # A single fixed width can miss side-seat ranks when merged blobs contain
+            # extra suit/button pixels; select the best non-joker classification.
             rank_crop_h = max(min_bh, max_bh)
-            rank_x1 = min(w, xx0 + rank_crop_w)
             rank_y1 = min(h, yy0 + rank_crop_h)
-            pred = classify_rank(img[yy0:rank_y1, xx0:rank_x1], templates)
-            if pred is None:
+            crop_widths = sorted(
+                {
+                    max(min_bw, int(round(max_bw * 0.56))),
+                    max(min_bw, int(round(max_bw * 0.66))),
+                    max(min_bw, int(round(max_bw * 0.74))),
+                    max(min_bw, int(round(max_bw * 0.84))),
+                    max(min_bw, int(round(max_bw * 0.94))),
+                    max(min_bw, int(round(max_bw * 1.00))),
+                }
+            )
+
+            best_rank = ""
+            best_score = -1.0
+            best_x1 = xx0
+            for crop_w in crop_widths:
+                rank_x1 = min(w, xx0 + crop_w)
+                pred = classify_rank(img[yy0:rank_y1, xx0:rank_x1], templates)
+                if pred is None:
+                    continue
+                rank, score = pred
+                if rank in {"JOKER", "BLACK_JOKER", "RED_JOKER"} or score < min_score:
+                    continue
+                if not table_context_ok(img, xx0, yy0, rank_x1, rank_y1, score, strict_min_white=0.35):
+                    continue
+                if score > best_score:
+                    best_rank = rank
+                    best_score = score
+                    best_x1 = rank_x1
+
+            if best_rank == "":
                 continue
-            rank, score = pred
-            if rank in {"JOKER", "BLACK_JOKER", "RED_JOKER"} or score < min_score:
-                continue
-            if not table_context_ok(img, xx0, yy0, rank_x1, rank_y1, score, strict_min_white=0.35):
-                continue
-            out.append(DetectResult(rank=rank, score=score, bbox=(xx0, yy0, rank_x1, rank_y1)))
+            out.append(DetectResult(rank=best_rank, score=best_score, bbox=(xx0, yy0, best_x1, rank_y1)))
             continue
 
         if is_tall_rank_with_suit:
