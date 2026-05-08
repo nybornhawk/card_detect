@@ -616,8 +616,13 @@ def detect_card_tops_for_edge(
         # Joint score: keep regular staircase preference, but avoid dropping a valid
         # extra top card in stacked columns (e.g. 6-of-a-kind) when spacing is only
         # slightly irregular at the very top.
-        stability_score = regularity + 3.0 * float(len(deduped))
-        key = (multi_flag, stability_score, regularity, -float(first_y))
+        # Prefer sampling strips near the rank/suit gap (around off=32 on 1119w),
+        # which is usually less disturbed than the dense rank-stroke area.
+        preferred_off = scaled(32, img_w)
+        off_distance = abs(off - preferred_off)
+        off_bias = max(0.0, 1.2 - 0.06 * float(off_distance))
+        stability_score = regularity + 3.0 * float(len(deduped)) + off_bias
+        key = (multi_flag, stability_score, regularity, -float(off_distance), -float(first_y))
         candidates.append((key, deduped))
 
     if not candidates:

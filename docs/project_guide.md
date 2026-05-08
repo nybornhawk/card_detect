@@ -503,6 +503,98 @@ detect_card_tops_for_edge(white_mask, edge_x, y_offset, img_h, img_w)
 
 它沿着某个 `edge_x + offset` 的竖条扫描，找白色比例突然升高的位置。
 
+### `detect_card_tops_for_edge()` 详细机制（含实图）
+
+这一段是手牌列顶点检测里最容易误解的部分。下面用 `frame_000001`、`edge_x=806` 做完整说明。
+
+#### 1) 先明确坐标系：`local_y` 和 `abs_y`
+
+- `local_y`：手牌 ROI 内的行号。
+- `abs_y`：整张图里的绝对行号。
+- 转换公式：
+
+```text
+abs_y = local_y + y_offset
+```
+
+本例 `h=696`，所以 `y_offset=int(0.45*h)=313`。  
+因此：
+
+```text
+473 = 160 + 313
+507 = 194 + 313
+549 = 236 + 313
+```
+
+图示：  
+![坐标还原与三处触发点](assets/detect_tops_frame000001_math.png)
+
+#### 2) 每个 offset 都会独立产生一组 `raw_starts`
+
+代码会尝试多个 `off`，在 `edge_x + off` 的窄竖条上计算 `row_score`（该行白色比例）。  
+当以下条件同时满足时记为“起点”：
+
+```text
+row_score[y-1] < 0.35
+row_score[y]   >= 0.75
+mean(row_score[y:y+lookahead]) > 0.55
+```
+
+本例 `off=8` 的 raw 示意（能看到 473/507/516/549）：  
+![off=8 raw starts](assets/detect_tops_edge806_off08.png)
+
+本例 `off=12` 的 raw 示意（主候选是 507/549）：  
+![off=12 raw starts](assets/detect_tops_edge806_off12.png)
+
+#### 3) `raw_starts` 不是最终结果：还要过两道过滤
+
+1. **去重过滤（dedupe）**  
+   相邻候选若间距 `< dedupe_gap`（当前约 30 像素），后者会被合并掉。  
+   典型例子：`507` 和 `516` 只差 9，会只保留一个。
+
+2. **高度范围过滤（range）**  
+   只保留 `y_low <= y <= y_high`，默认：
+
+```text
+y_low  = 0.44h
+y_high = 0.82h
+```
+
+#### 4) 为什么可能选中 `off=12` 而不是 `off=8`
+
+每个 `off` 过滤后得到 `deduped`，再计算评分：
+
+```python
+regularity = -mean(abs(diff(deduped) - expected_step))  # 越接近期望间隔越好
+stability_score = regularity + 3.0 * len(deduped) + off_bias
+key = (multi_flag, stability_score, regularity, -off_distance, -first_y)
+```
+
+- `multi_flag`：是否至少 2 个点（优先保证“成列”）。
+- `regularity`：台阶间距越规整越高。
+- `off_bias`：偏好更靠近 `off=32` 的采样列（通常更靠近 rank/suit 间隙，噪声更低）。
+- `off_distance`：同分时优先更接近 32 的 `off`。
+
+本例里，`off=8` 虽然点更多，但间距更不规整；`off=12` 间距更规整，早期策略常会把它排在前面。  
+引入 `off=32` 偏好后，候选稳定性更接近“rank/suit 间隙采样”。
+
+`off=32` 示意：  
+![off=32 raw starts](assets/detect_tops_edge806_off32.png)
+
+对比更右侧采样（用于观察“还可否继续右移”）：  
+![off=60 raw starts](assets/detect_tops_edge806_off60.png)  
+![off=64 raw starts](assets/detect_tops_edge806_off64.png)
+
+#### 5) 调参建议（手牌顶点问题优先看这里）
+
+遇到“上层起点丢失 / 噪点抢分”时，建议按顺序排查：
+
+1. 先看各 `off` 的 raw 图，确认问题发生在“候选生成”还是“后续分类”。
+2. 检查 `dedupe_gap` 是否把真实点合并掉。
+3. 检查 `lookahead` 阈值是否过严。
+4. 评估 `off` 采样集合是否需要右移或扩展。
+5. 最后再调评分权重（`regularity`、`len`、`off_bias`）。
+
 ### hand rank window
 
 每张手牌的点数窗口固定在牌左上角附近：

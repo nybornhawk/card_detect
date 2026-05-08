@@ -841,12 +841,18 @@ def parse_args() -> argparse.Namespace:
         help="Optional directory to save debug frames with detection boxes.",
     )
     p.add_argument("--max-frames", type=int, default=0, help="Stop after N frames (0 means unlimited).")
+    p.add_argument(
+        "--keep-replay-pngs",
+        action="store_true",
+        help="Do not delete existing replay/debug and replay/raw PNG files before running.",
+    )
     return p.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    clear_replay_pngs()
+    if not args.keep_replay_pngs:
+        clear_replay_pngs()
     template_dir = Path(args.templates)
     bootstrap_ref = Path(args.bootstrap_ref)
     if not bootstrap_ref.exists() and not template_dir.exists():
