@@ -59,3 +59,48 @@
 - 修复后 `edge_x=517` 选出的起点为：`[472, 514]`。
 - `frame_000004` 识别结果恢复为两张 `10`。
 - signature 从 `... J J J 10 8 ...` 恢复为 `... J J J 10 10 8 ...`。
+
+---
+
+## 2. frame_000127 右侧 `Q*` 漏检（与“加倍”按钮干扰有关）
+
+### 现象
+
+- 期望：Right 出牌是 `8 8 8 Q*`。
+- 实际：只识别出 `8 8 8`，最右侧 `Q*` 丢失。
+
+### 图像证据（分步透视）
+
+1) `card_zone` 与前景 mask 生成过程：
+
+![frame127 card-zone steps](assets/issue_frame127_card_zone_steps.png)
+
+2) 连通域分块结果（可见异常大块 `64x56`）：
+
+![frame127 components](assets/issue_frame127_components.png)
+
+3) 局部放大（原图 vs 二值 mask）：
+
+![frame127 blob zoom](assets/issue_frame127_blob_zoom.png)
+
+4) 形态学阶段对比（raw/open/close/fill_holes）：
+
+![frame127 blob morph stages](assets/issue_frame127_blob_stages.png)
+
+### 根因
+
+不是 wildcard 标记失败，而是 rank 候选在 table 连通块阶段被污染：
+
+- `Q` 数字与邻近像素（花色/按钮边缘/动画像素）在 table mask 里形成大连通块（`64x56`）。
+- 该大块进入 `is_oversized_rank_merge` 分支时，旧逻辑采用单一固定宽度裁剪，容易把 `Q` 误裁成低分 `RED_JOKER` 样式片段，最终被丢弃。
+
+### 修复
+
+1. 连通块前预抑制右侧“加倍”按钮像素：`suppress_right_jiabei_button(mask, img)`。
+2. oversized rank 裁剪从“固定单宽度”升级为“多宽度试裁，取最高分非 JOKER 结果”。
+3. table mask 去掉 `fill_holes`（仅保留 opening + closing），降低封闭后整块填实造成的粘连放大。
+
+### 验证结果
+
+- `frame_000127` 恢复为：Right = `8 8 8 Q*`。
+- 结论：仅靠 negative template 不能解决“牌+按钮混合大块”；需要“前置抑制 + 裁剪策略升级”。
