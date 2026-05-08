@@ -28,6 +28,8 @@ dist-ssr
 *.jpeg
 *.JPEG
 
+replay/
+__pycache__/
+*.pyc
 /*.png
-/replay/**/*.png
-/tmp_seq/**/*.png
+tmp_seq/
