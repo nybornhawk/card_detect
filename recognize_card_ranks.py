@@ -830,6 +830,68 @@ def suppress_right_jiabei_button(mask: np.ndarray, img: np.ndarray) -> np.ndarra
     return ensure_uint8_binary(out)
 
 
+def suppress_action_prompt_buttons(mask: np.ndarray, img: np.ndarray) -> np.ndarray:
+    """
+    Remove center action-prompt buttons ("不出/提示/出牌") from table text mask.
+
+    This keeps overlay frames usable by reducing button/card merged components,
+    instead of dropping the whole frame.
+    """
+    out = ensure_uint8_binary(mask).astype(bool)
+    if out.sum() == 0:
+        return ensure_uint8_binary(out)
+
+    h, w = img.shape[:2]
+    r = img[:, :, 0]
+    g = img[:, :, 1]
+    b = img[:, :, 2]
+
+    roi = np.zeros_like(out, dtype=bool)
+    x0 = int(w * 0.22)
+    x1 = int(w * 0.80)
+    y0 = int(h * 0.34)
+    y1 = int(h * 0.54)
+    roi[y0:y1, x0:x1] = True
+
+    # Blue buttons ("不出/提示")
+    blue = (b > 120) & (r < 170) & (g < 220)
+    # Yellow button ("出牌")
+    yellow = (r > 165) & (g > 115) & (b < 150)
+    btn = (blue | yellow) & roi
+
+    labels, n = ndi.label(btn)
+    if n <= 0:
+        return ensure_uint8_binary(out)
+    objects = ndi.find_objects(labels)
+
+    # Keep only button-like connected components in the center lane.
+    for i in range(1, n + 1):
+        sl = objects[i - 1]
+        if sl is None:
+            continue
+        yy0, yy1 = sl[0].start, sl[0].stop
+        xx0, xx1 = sl[1].start, sl[1].stop
+        bw = xx1 - xx0
+        bh = yy1 - yy0
+        area = int((labels[sl] == i).sum())
+        if bw < max(18, scaled(20, w)) or bw > max(160, scaled(190, w)):
+            continue
+        if bh < max(16, scaled(18, w)) or bh > max(90, scaled(95, w)):
+            continue
+        if area < max(180, scaled(250, w)):
+            continue
+
+        pad_x = max(2, scaled(3, w))
+        pad_y = max(2, scaled(2, w))
+        sx0 = max(0, xx0 - pad_x)
+        sx1 = min(w, xx1 + pad_x)
+        sy0 = max(0, yy0 - pad_y)
+        sy1 = min(h, yy1 + pad_y)
+        out[sy0:sy1, sx0:sx1] = False
+
+    return ensure_uint8_binary(out)
+
+
 def suppress_thin_horizontal_bridges(mask: np.ndarray) -> np.ndarray:
     """
     Break thin horizontal bridges on oversized components.
@@ -994,6 +1056,7 @@ def detect_table_ranks(
 ) -> List[DetectResult]:
     h, w = img.shape[:2]
     text = build_text_mask_near_cards(img)
+    text = suppress_action_prompt_buttons(text, img)
     text = suppress_right_jiabei_button(text, img)
     text = suppress_thin_horizontal_bridges(text)
 
@@ -1630,7 +1693,11 @@ def smooth_column_predictions(results: List[DetectResult]) -> List[DetectResult]
         if len(items) < 4:
             return items
 
-        normal_items = [x for x in items if x.rank not in {"JOKER", "BLACK_JOKER", "RED_JOKER"}]
+        normal_items = [
+            x
+            for x in items
+            if x.rank not in {"JOKER", "BLACK_JOKER", "RED_JOKER"} and not x.is_wildcard
+        ]
         if len(normal_items) < 4:
             return items
 
@@ -1642,6 +1709,22 @@ def smooth_column_predictions(results: List[DetectResult]) -> List[DetectResult]
         if major_count < len(normal_items) - 1 or minor_count != 1:
             return items
 
+        major_scores = [x.score for x in normal_items if x.rank == major_rank]
+        minor_items = [x for x in normal_items if x.rank == minor_rank]
+        if not major_scores or len(minor_items) != 1:
+            return items
+        major_avg = float(sum(major_scores) / len(major_scores))
+        minor_item = minor_items[0]
+
+        # Only rewrite when the singleton is clearly weaker than the column mode.
+        # This prevents overriding high-confidence top cards (e.g. 8* over 7/7/7).
+        if major_avg < 0.80:
+            return items
+        if minor_item.score >= 0.84:
+            return items
+        if minor_item.score >= major_avg - 0.10:
+            return items
+
         patched: List[DetectResult] = []
         patched_once = False
         for item in items:
@@ -1649,6 +1732,7 @@ def smooth_column_predictions(results: List[DetectResult]) -> List[DetectResult]
                 not patched_once
                 and item.rank == minor_rank
                 and item.rank not in {"JOKER", "BLACK_JOKER", "RED_JOKER"}
+                and not item.is_wildcard
             ):
                 patched.append(
                     DetectResult(
@@ -1674,7 +1758,7 @@ def smooth_column_predictions(results: List[DetectResult]) -> List[DetectResult]
             mode_rank, mode_count = Counter(ranks).most_common(1)[0]
         for item in items:
             rank = item.rank
-            if mode_count >= 2 and rank != mode_rank and item.score < 0.76:
+            if mode_count >= 2 and rank != mode_rank and item.score < 0.76 and not item.is_wildcard:
                 # Helps stacked same-rank columns (e.g. K/K/K, Q/Q/Q).
                 rank = mode_rank
             out.append(
@@ -1695,6 +1779,8 @@ def smooth_column_predictions(results: List[DetectResult]) -> List[DetectResult]
                 24 <= y_gap <= 60
                 and bottom.score >= 0.72
                 and top.rank != bottom.rank
+                and not top.is_wildcard
+                and not bottom.is_wildcard
                 and (top.score < 0.70 or top.score + 0.15 < bottom.score)
             ):
                 out = [
@@ -1742,9 +1828,7 @@ def detect_hand_ranks(
             continue
         results.append(DetectResult(rank=rank, score=score, bbox=(x0, y0_abs, x1, y1)))
 
-    if not results:
-        return []
-    return smooth_column_predictions(results)
+    return results
 
 
 def draw_debug(img: np.ndarray, results: Iterable[DetectResult], output_path: Path) -> None:
@@ -1837,7 +1921,10 @@ def main() -> None:
             img, trump_templates, min_score=args.trump_min_score
         )
 
-    results = mark_wildcards(img, detect_hand_ranks(img, templates), mode="hand", trump_rank=trump_rank)
+    hand_base_results = detect_hand_ranks(img, templates)
+    results = smooth_column_predictions(
+        mark_wildcards(img, hand_base_results, mode="hand", trump_rank=trump_rank)
+    )
     table_results = mark_wildcards(
         img,
         detect_table_ranks(

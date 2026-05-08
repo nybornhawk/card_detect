@@ -45,6 +45,7 @@ from recognize_card_ranks import (
     load_trump_templates,
     mark_wildcards,
     normalize_rank_text,
+    smooth_column_predictions,
 )
 
 
@@ -980,7 +981,9 @@ def main() -> None:
                     trump_rank = detected_rank
 
         hand_base_results = detect_hand_ranks(frame, templates)
-        hand_results = mark_wildcards(frame, hand_base_results, mode="hand", trump_rank=trump_rank)
+        hand_results = smooth_column_predictions(
+            mark_wildcards(frame, hand_base_results, mode="hand", trump_rank=trump_rank)
+        )
         table_results = mark_wildcards(
             frame,
             detect_table_ranks(
@@ -1073,11 +1076,13 @@ def main() -> None:
                     # This avoids losing wildcard count when current frame is partially occluded.
                     snapshot_cards: List[CardItem] | None = None
                     if pending_init_frame is not None and pending_init_hand_base_results is not None:
-                        snap_marked = mark_wildcards(
-                            pending_init_frame,
-                            pending_init_hand_base_results,
-                            mode="hand",
-                            trump_rank=trump_rank,
+                        snap_marked = smooth_column_predictions(
+                            mark_wildcards(
+                                pending_init_frame,
+                                pending_init_hand_base_results,
+                                mode="hand",
+                                trump_rank=trump_rank,
+                            )
                         )
                         snapshot_cards = cards_from_results(snap_marked)
                     if snapshot_cards is not None and (
@@ -1104,9 +1109,9 @@ def main() -> None:
                 detail_log_path,
                 json.dumps(
                     {
-                        "type": "seat_overlay_skip",
+                        "type": "seat_overlay_detected",
                         "frame_id": frame_id,
-                        "skip_seats": ["left", "top", "right", "self"],
+                        "action": "mask_only",
                         "reason": "action_prompt_buttons",
                         "blue_frac": round(prompt_blue_frac, 4),
                         "yellow_frac": round(prompt_yellow_frac, 4),
@@ -1115,10 +1120,6 @@ def main() -> None:
                 ),
             )
         for seat in SEATS:
-            if has_prompt_overlay:
-                # Skip all seats on action-prompt frames to avoid
-                # transient signature changes caused by button/animation occlusion.
-                continue
             seat_results = repair_singleton_rank_outlier(by_seat[seat])
             seat_results = repair_low_confidence_by_pattern(seat_results)
             seat_cards = cards_from_results_in_table_order(seat_results)
