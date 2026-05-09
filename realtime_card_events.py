@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import shutil
 import subprocess
 import sys
 import time
@@ -742,17 +743,25 @@ def frame_paths_from_dir(frame_dir: Path) -> List[Path]:
     return paths
 
 
-def clear_replay_pngs() -> None:
-    """Remove previous PNG artifacts under replay/debug and replay/raw."""
-    targets = [Path("replay/debug"), Path("replay/raw")]
-    for d in targets:
-        if not d.exists():
-            continue
-        for p in d.glob("*.png"):
-            try:
+def clear_replay_contents() -> None:
+    """Remove all existing contents under the local replay directory."""
+    replay_dir = Path("replay").resolve()
+    workspace = Path.cwd().resolve()
+    if replay_dir == workspace or workspace not in replay_dir.parents:
+        raise RuntimeError(f"Refusing to clear unsafe replay path: {replay_dir}")
+    if not replay_dir.exists():
+        return
+    if not replay_dir.is_dir():
+        raise RuntimeError(f"Replay path is not a directory: {replay_dir}")
+
+    for p in replay_dir.iterdir():
+        try:
+            if p.is_dir():
+                shutil.rmtree(p)
+            else:
                 p.unlink()
-            except FileNotFoundError:
-                continue
+        except FileNotFoundError:
+            continue
 
 
 def parse_args() -> argparse.Namespace:
@@ -842,17 +851,22 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--max-frames", type=int, default=0, help="Stop after N frames (0 means unlimited).")
     p.add_argument(
-        "--keep-replay-pngs",
+        "--keep-replay",
         action="store_true",
-        help="Do not delete existing replay/debug and replay/raw PNG files before running.",
+        help="Compatibility no-op: replay contents are kept by default.",
+    )
+    p.add_argument(
+        "--clear-replay",
+        action="store_true",
+        help="Delete all existing contents under replay/ before running.",
     )
     return p.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    if not args.keep_replay_pngs:
-        clear_replay_pngs()
+    if args.clear_replay:
+        clear_replay_contents()
     template_dir = Path(args.templates)
     bootstrap_ref = Path(args.bootstrap_ref)
     if not bootstrap_ref.exists() and not template_dir.exists():

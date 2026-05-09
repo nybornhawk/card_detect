@@ -1135,7 +1135,7 @@ def detect_table_ranks(
 
     min_bw = max(8, scaled(10, w))
     max_bw = max(min_bw + 1, scaled(32, w))
-    near_wide_max_bw = max_bw + max(2, scaled(3, w))
+    near_wide_max_bw = max_bw + max(4, scaled(6, w))
     min_bh = max(16, scaled(24, w))
     max_bh = max(min_bh + 1, scaled(38, w))
     min_area = max(60, scaled(80, w))
@@ -1151,6 +1151,10 @@ def detect_table_ranks(
     top_center_joker_y_max = int(h * 0.36)
     top_center_joker_x_min = int(w * 0.36)
     top_center_joker_x_max = int(w * 0.64)
+    center_self_x_min = int(w * 0.40)
+    center_self_x_max = int(w * 0.60)
+    center_self_y_min = int(h * 0.34)
+    center_self_y_max = int(h * 0.52)
 
     components: List[Tuple[int, int, int, int, int, int, int, int]] = []
     for i in range(1, n + 1):
@@ -1159,10 +1163,17 @@ def detect_table_ranks(
             continue
         y0, y1 = sl[0].start, sl[0].stop
         x0, x1 = sl[1].start, sl[1].stop
-        if y0 < y_min or y0 > y_max or x0 < x_min or x1 > x_max:
-            continue
         bw = x1 - x0
         bh = y1 - y0
+        cx = (x0 + x1) / 2.0
+        allow_center_self_joker_fragment = (
+            y_max < y0 <= int(h * 0.53)
+            and center_self_x_min <= cx <= center_self_x_max
+            and bw <= max(22, scaled(24, w))
+            and bh <= max(42, scaled(44, w))
+        )
+        if y0 < y_min or (y0 > y_max and not allow_center_self_joker_fragment) or x0 < x_min or x1 > x_max:
+            continue
         area = int((labels[sl] == i).sum())
         components.append((i, x0, y0, x1, y1, bw, bh, area))
 
@@ -1209,7 +1220,12 @@ def detect_table_ranks(
         ubh = uy1 - uy0
         if ubw < merge_min_bw or ubw > merge_max_bw or ubh < merge_min_bh or ubh > merge_max_bh:
             continue
-        if ux0 > side_mid_left and ux1 < side_mid_right:
+        is_center_self_joker = (
+            center_self_x_min <= ux0
+            and ux1 <= center_self_x_max
+            and center_self_y_min <= uy0 <= center_self_y_max
+        )
+        if ux0 > side_mid_left and ux1 < side_mid_right and not is_center_self_joker:
             continue
 
         pad = max(1, scaled(1, w))
@@ -1524,7 +1540,7 @@ def detect_table_ranks(
         xx1 = min(w, x1 + pad)
         yy1 = min(h, y1 + pad)
 
-        if is_oversized_rank_merge:
+        if is_near_wide_rank or is_oversized_rank_merge:
             # Use compact top-left crops with a few candidate widths.
             # A single fixed width can miss side-seat ranks when merged blobs contain
             # extra suit/button pixels; select the best non-joker classification.
