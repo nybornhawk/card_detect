@@ -167,3 +167,69 @@ score >= 0.78 and ctx_white_top >= 0.62
 1) 挖空阶段是否误删候选；  
 2) 候选存在但被上下文门槛误拒。  
 本问题属于第 2 类。
+
+---
+
+## 4. frame_000043：left 出牌 `6 Q* 8 9 10` 漏掉 `10`
+
+### 现象
+
+- 期望：left = `6 Q* 8 9 10`
+- 实际：left = `6 Q* 8 9`
+- 用户疑问：既然已经做了 `不出/提示/出牌` 按钮区域挖空，为什么还是会漏牌？
+
+### 图像证据
+
+1) 检测流水线分步图（build/prompt/final）：
+
+![left10 pipeline](assets/issue_left10_miss_pipeline.png)
+
+2) `10` 候选的上下文判定窗口（rank crop / ctx_full / ctx_top）：
+
+![left10 context](assets/issue_left10_context_explain.png)
+
+3) 按钮挖空差分图（被挖掉像素）：
+
+![left10 prompt diff](assets/issue_left10_prompt_diff_explain.png)
+
+### 根因
+
+这次不是“按钮挖空把 `10` 删掉了”，而是：
+
+- `10` 候选连通块在 final mask 中仍存在；
+- `classify_rank` 已给出 `('10', 0.7006)`；
+- 但 `table_context_ok()` 因按钮动画污染了下方白底上下文，导致 `ctx_white_full` 低于阈值而拒绝该候选。
+
+关键数据（frame_43）：
+
+- 候选框约：`(268,246,293,275)`
+- 分类分数：`0.7006`
+- `ctx_white_full ≈ 0.433`（偏低）
+- `ctx_white_top ≈ 0.757`（上半区其实健康）
+
+另据差分图统计：
+
+- `removed_total_pixels = 5199`
+- `removed_in_left_focus = 445`
+- `removed_in_left10_bbox = 0`
+
+说明按钮挖空在全局有作用，但对该 `10` 框没有直接删除。
+
+### 修复
+
+文件：`recognize_card_ranks.py`  
+函数：`table_context_ok()`
+
+新增侧边位按钮遮挡兜底：
+
+```text
+if score >= 0.70 and ctx_white_top >= 0.72: return True
+```
+
+意图：仅在“分数达标 + 上半区白底很强”时放行，避免漏掉被按钮遮挡下半区的真实牌（尤其 `10`）。
+
+### 验证结果
+
+- `frame_000043` 恢复为：left = `6 Q* 8 9 10`
+- 事件流回归（前 70 帧）已发出：`left 6 Q* 8 9 10`
+- 历史按钮误检帧 `frame_000114` / `frame_000127` 未复发。

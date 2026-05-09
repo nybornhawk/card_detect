@@ -1061,6 +1061,11 @@ def table_context_ok(
     # lower contextual area is contaminated by button animation.
     if score >= 0.78 and ctx_white_top >= 0.62:
         return True
+    # Some side-seat ranks (especially "10") become partially occluded by
+    # action buttons and score lower, while the top-row card context remains
+    # very strong. Allow this narrow case to avoid false card-count drop.
+    if score >= 0.70 and ctx_white_top >= 0.72:
+        return True
     return False
 
 
