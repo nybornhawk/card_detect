@@ -1,4 +1,4 @@
-python realtime_card_events.py --bbox 0,0,1119,696 --jsonl - --save-frame-dir .\replay\raw --save-debug-dir .\replay\debug --stable-frames 2
+python realtime_card_events.py --bbox 0,0,1119,696 --jsonl - --save-frame-dir .\replay\raw --save-debug-dir .\replay\debug --stable-frames 2  --clear-replay
 
 流程: detect -> crop -> mask -> compare?
 
@@ -21,6 +21,12 @@ text = (black | red) & card_zone
 形态学清理
 opening(2x2)、closing(2x2)、fill_holes
 见 recognize_card_ranks.py (line 662)
+
+
+--stable-frames 1:
+看起来只需要考虑将显示三种按钮的帧忽略不算，另外有顺子动画的剔除不算。应该准确率就很高了。
+
+
 
 
 出牌候选范围

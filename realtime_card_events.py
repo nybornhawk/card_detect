@@ -154,6 +154,24 @@ def cards_signature(cards: List[CardItem]) -> str:
     return " ".join(parts)
 
 
+def init_hand_display_sort_key(card: CardItem, trump_rank: str) -> Tuple[int, int]:
+    rank = normalize_rank_text(card.rank)
+    trump = normalize_rank_text(trump_rank) if trump_rank else ""
+    if rank == "RED_JOKER":
+        return (0, 0)
+    if rank in {"BLACK_JOKER", "JOKER"}:
+        return (1, 0)
+    if card.wildcard:
+        return (2, 0)
+    if trump and rank == trump:
+        return (3, 0)
+    return (4, -RANK_ORDER.get(rank, 0))
+
+
+def init_hand_display_signature(cards: List[CardItem], trump_rank: str) -> str:
+    return cards_signature(sorted(cards, key=lambda c: init_hand_display_sort_key(c, trump_rank)))
+
+
 def cards_rank_signature(cards: List[CardItem]) -> str:
     if not cards:
         return ""
@@ -716,7 +734,8 @@ def emit_event(
     concise_line = ""
     if event.type == "init_hand":
         trump_text = event.trump_rank if event.trump_rank else "?"
-        concise_line = f"{event.player}\t{event.signature}\ttrump={trump_text}"
+        display_sig = init_hand_display_signature(event.cards, event.trump_rank)
+        concise_line = f"{event.player}\t{display_sig}\ttrump={trump_text}"
     elif event.type == "play":
         concise_line = f"{event.player}\t{event.signature}"
     if concise_line:
