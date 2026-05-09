@@ -1139,6 +1139,11 @@ def main() -> None:
                     ensure_ascii=False,
                 ),
             )
+        if not init_hand_done:
+            frame_id += 1
+            if not offline_mode:
+                time.sleep(max(0.0, 1.0 / max(0.1, args.fps)))
+            continue
         for seat in SEATS:
             seat_results = repair_singleton_rank_outlier(by_seat[seat])
             seat_results = repair_low_confidence_by_pattern(seat_results)
