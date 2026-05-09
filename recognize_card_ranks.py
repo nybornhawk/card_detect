@@ -835,16 +835,22 @@ def suppress_right_jiabei_button(mask: np.ndarray, img: np.ndarray) -> np.ndarra
     return ensure_uint8_binary(out)
 
 
-def suppress_action_prompt_buttons(mask: np.ndarray, img: np.ndarray) -> np.ndarray:
+def suppress_action_prompt_buttons(
+    mask: np.ndarray, img: np.ndarray, return_removed: bool = False
+) -> np.ndarray | Tuple[np.ndarray, np.ndarray]:
     """
     Remove center action-prompt buttons ("不出/提示/出牌") from table text mask.
 
     This keeps overlay frames usable by reducing button/card merged components,
     instead of dropping the whole frame.
     """
-    out = ensure_uint8_binary(mask).astype(bool)
+    original = ensure_uint8_binary(mask).astype(bool)
+    out = original.copy()
     if out.sum() == 0:
-        return ensure_uint8_binary(out)
+        result = ensure_uint8_binary(out)
+        if return_removed:
+            return result, ensure_uint8_binary(np.zeros_like(out, dtype=bool))
+        return result
 
     h, w = img.shape[:2]
     r = img[:, :, 0]
@@ -854,7 +860,10 @@ def suppress_action_prompt_buttons(mask: np.ndarray, img: np.ndarray) -> np.ndar
     y0 = int(h * 0.34)
     y1 = int(h * 0.54)
     if y1 <= y0:
-        return ensure_uint8_binary(out)
+        result = ensure_uint8_binary(out)
+        if return_removed:
+            return result, ensure_uint8_binary(np.zeros_like(out, dtype=bool))
+        return result
 
     # Tighter color gating so button glow/animation does not bridge all three
     # buttons into one giant connected component.
@@ -949,7 +958,10 @@ def suppress_action_prompt_buttons(mask: np.ndarray, img: np.ndarray) -> np.ndar
                 ry1 = min(h, yy1 + pad_y)
                 out[ry0:ry1, rx0:rx1] = False
 
-    return ensure_uint8_binary(out)
+    result = ensure_uint8_binary(out)
+    if return_removed:
+        return result, ensure_uint8_binary(original & (~out))
+    return result
 
 
 def suppress_thin_horizontal_bridges(mask: np.ndarray) -> np.ndarray:
@@ -1032,6 +1044,7 @@ def table_context_ok(
     y1: int,
     score: float,
     strict_min_white: float,
+    prompt_removed_mask: np.ndarray | None = None,
 ) -> bool:
     h, w = img.shape[:2]
     ctx_x1 = min(w, x1 + scaled(28, w))
@@ -1049,6 +1062,10 @@ def table_context_ok(
     # Side-seat lower rows are commonly affected by "play" button overlap below rank text.
     # Re-evaluate without bottom extension (only rank-height rows + right context).
     ctx_white_top = white_card_fraction(img[y0:y1, x0:ctx_x1])
+    if prompt_removed_mask is not None and score >= 0.74 and ctx_white_top >= 0.50:
+        prompt_overlap = int(prompt_removed_mask[y0:ctx_y1, x0:ctx_x1].sum())
+        if prompt_overlap >= max(24, scaled(24, w)):
+            return True
     if score >= 0.88 and ctx_white_top >= 0.48:
         return True
     if score >= 0.82 and ctx_white_top >= 0.52:
@@ -1125,7 +1142,7 @@ def detect_table_ranks(
 ) -> List[DetectResult]:
     h, w = img.shape[:2]
     text = build_text_mask_near_cards(img)
-    text = suppress_action_prompt_buttons(text, img)
+    text, prompt_removed_mask = suppress_action_prompt_buttons(text, img, return_removed=True)
     text = suppress_right_jiabei_button(text, img)
     text = suppress_thin_horizontal_bridges(text)
 
@@ -1568,7 +1585,16 @@ def detect_table_ranks(
                 rank, score = pred
                 if rank in {"JOKER", "BLACK_JOKER", "RED_JOKER"} or score < min_score:
                     continue
-                if not table_context_ok(img, xx0, yy0, rank_x1, rank_y1, score, strict_min_white=0.35):
+                if not table_context_ok(
+                    img,
+                    xx0,
+                    yy0,
+                    rank_x1,
+                    rank_y1,
+                    score,
+                    strict_min_white=0.35,
+                    prompt_removed_mask=prompt_removed_mask,
+                ):
                     continue
                 if score > best_score:
                     best_rank = rank
@@ -1606,7 +1632,16 @@ def detect_table_ranks(
             rank, score = pred
             if rank in {"JOKER", "BLACK_JOKER", "RED_JOKER"} or score < min_score:
                 continue
-            if not table_context_ok(img, xx0, yy0, xx1, rank_yy1, score, strict_min_white=0.45):
+            if not table_context_ok(
+                img,
+                xx0,
+                yy0,
+                xx1,
+                rank_yy1,
+                score,
+                strict_min_white=0.45,
+                prompt_removed_mask=prompt_removed_mask,
+            ):
                 continue
             out.append(DetectResult(rank=rank, score=score, bbox=(xx0, yy0, xx1, rank_yy1)))
             continue
@@ -1637,7 +1672,16 @@ def detect_table_ranks(
 
         # Rank text on a real table card should be accompanied by enough white card background
         # to its right/bottom. This removes false hits on center UI texts/countdown badges.
-        if not table_context_ok(img, xx0, yy0, xx1, yy1, score, strict_min_white=0.45):
+        if not table_context_ok(
+            img,
+            xx0,
+            yy0,
+            xx1,
+            yy1,
+            score,
+            strict_min_white=0.45,
+            prompt_removed_mask=prompt_removed_mask,
+        ):
             # Top-center vertical JOKER can be split into narrow fragments that still
             # classify well as JOKER, but fail full-context white checks.
             # Allow only high-confidence joker-like fragments in top-center lane.
@@ -1750,7 +1794,14 @@ def detect_table_ranks(
                 continue
 
             if not table_context_ok(
-                img, xx0, yy0, xx1, yy1, score, strict_min_white=wide_blob_min_white
+                img,
+                xx0,
+                yy0,
+                xx1,
+                yy1,
+                score,
+                strict_min_white=wide_blob_min_white,
+                prompt_removed_mask=prompt_removed_mask,
             ):
                 continue
 
