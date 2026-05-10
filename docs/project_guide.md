@@ -673,17 +673,20 @@ detect_table_ranks(img, templates, min_score=0.40)
 ```mermaid
 flowchart TD
     A[整张截图] --> B[build_text_mask_near_cards]
-    B --> C[suppress_thin_horizontal_bridges]
-    C --> D[ndi.label 连通域]
-    D --> E[按全局候选范围过滤]
-    E --> F[特殊 JOKER 恢复]
-    E --> G[宽块拆分]
-    E --> H[高但不宽的 rank+花色处理]
-    F --> I[普通 classify_rank]
-    G --> I
-    H --> I
-    I --> J[去重]
-    J --> K[桌面 DetectResult]
+    B --> C[suppress_action_prompt_buttons]
+    C --> D[suppress_right_jiabei_button]
+    D --> E[suppress_thin_horizontal_bridges]
+    E --> F[ndi.label 连通域]
+    F --> G[按全局候选范围过滤]
+    G --> H[特殊 JOKER 恢复]
+    G --> I[宽块拆分]
+    G --> J[高但不宽的 rank+花色处理]
+    H --> K[普通 classify_rank]
+    I --> K
+    J --> K
+    K --> L[table_context_ok 白牌上下文检查]
+    L --> M[去重]
+    M --> N[桌面 DetectResult]
 ```
 
 ### 全局候选范围
@@ -734,6 +737,59 @@ suppress_thin_horizontal_bridges(mask)
 ```
 
 有些 UI 横线或牌边会把多个字粘成一个超宽块。这个函数会找很薄的水平桥，然后把它切断。
+
+### table_context_ok：白牌上下文检查
+
+`classify_rank()` 只回答“这个 crop 像不像某个点数”，但还不能证明它真的是一张牌。桌面上有按钮文字、头像文字、倒计时、昵称等 UI 噪声，也可能被模板误打到高分。
+
+所以桌面候选在分类之后，还要经过 `table_context_ok()`：
+
+```python
+ctx_x1 = min(w, x1 + scaled(28, w))
+ctx_y1 = min(h, y1 + scaled(40, w))
+ctx_white_full = white_card_fraction(img[y0:ctx_y1, x0:ctx_x1])
+```
+
+直觉：
+
+```text
+真实牌面点数旁边和下方，应该能看到足够多白色牌面背景。
+如果周围不是白色，很可能是 UI 文字或按钮噪声。
+```
+
+这里有两个白底比例：
+
+| 名称 | 窗口 | 用途 |
+|---|---|---|
+| `ctx_white_full` | rank 框 + 右侧背景 + 向下延伸一段 | 默认强检查，确认候选周围像真实牌面。 |
+| `ctx_white_top` | rank 框 + 右侧背景，高度只到 rank 底部 | 侧边玩家被按钮遮挡时的兜底检查。 |
+
+`ctx_white_full` 更严格，但容易被 `不出 / 提示 / 出牌` 按钮污染。按钮压在牌的下半部分时，rank 本体还在、分类分数也对，但 full window 往下延伸后会吃进按钮颜色，白底比例就会下降。
+
+`ctx_white_top` 只看 rank 同高度附近，避开按钮主体。如果候选在 left/right 低排、分类分数够高，且上半区白底仍然健康，就可以作为按钮遮挡帧的补救。
+
+### 按钮挖除和 ctx_white 的关系
+
+`suppress_action_prompt_buttons()` 会从 text mask 里挖掉中央按钮区域，防止按钮文字和牌面文字粘成大连通块。现在它还可以返回 `prompt_removed_mask`，表示“本帧哪些前景像素是按钮挖掉的”。
+
+注意：按钮挖除影响的是 **候选前景 mask**，而 `ctx_white_full/top` 是在 **原始 RGB 图** 上计算白牌比例。也就是说：
+
+```text
+按钮已经从 mask 里挖掉了，
+但按钮在原图里仍然会遮住白色牌面背景，
+所以 ctx_white_full 仍可能变低。
+```
+
+因此 `table_context_ok()` 有一个很窄的按钮遮挡特例：
+
+```python
+if prompt_removed_mask is not None and score >= 0.74 and ctx_white_top >= 0.50:
+    prompt_overlap = int(prompt_removed_mask[y0:ctx_y1, x0:ctx_x1].sum())
+    if prompt_overlap >= max(24, scaled(24, w)):
+        return True
+```
+
+这表示：只有当候选上下文窗口确实和按钮挖除区域明显重叠，且候选本身分数够高、上半区白底还过得去，才放松 `ctx_white_full`。没有按钮 overlap 的低白底候选不会因此放行。
 
 ### 高但不宽的普通牌面候选
 

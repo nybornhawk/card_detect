@@ -233,3 +233,117 @@ if score >= 0.70 and ctx_white_top >= 0.72: return True
 - `frame_000043` 恢复为：left = `6 Q* 8 9 10`
 - 事件流回归（前 70 帧）已发出：`left 6 Q* 8 9 10`
 - 历史按钮误检帧 `frame_000114` / `frame_000127` 未复发。
+
+---
+
+## 5. frame_000054：left 出牌 `8 8 9 9 10 10` 漏掉第一个 `10`
+
+### 现象
+
+- 期望：left = `8 8 9 9 10 10`
+- 实际：left = `8 8 9 9 10`
+- 后续牌型修补还可能把最后一张低分 `10` 改成 `8`，形成错误的 `8 8 9 9 8`。
+- 用户疑问：既然已经有 `不出 / 提示 / 出牌` 按钮挖空，为什么这个被按钮遮挡的 `10` 还是没识别？
+
+### 图像证据
+
+1) 原图标注：红框是漏掉的第一个 `10`，绿框是其他牌，蓝框是按钮挖除的大致区域。
+
+![frame54 left annotated](assets/issue_frame54_left_annotated.png)
+
+2) 按钮挖除后的 left ROI mask。可以看到按钮前景确实被挖掉了。
+
+![frame54 after button carve](assets/issue_frame54_after_button_carve_mask.png)
+
+3) 最终连通块 overlay。漏掉的第一个 `10` 候选仍然存在，并不是被挖空删掉。
+
+![frame54 components](assets/issue_frame54_components_overlay.png)
+
+4) `ctx_white_full` 和 `ctx_white_top` 的区别。红框是 rank crop，蓝框是 top window，黄框是 full window，紫色点是按钮挖除区域。
+
+![frame54 ctx full vs top](assets/issue_frame54_ctx_full_vs_top.png)
+
+### 根因
+
+这次按钮挖除是生效的，但它只作用在 **text mask 前景** 上，避免按钮文字/色块和牌面文字粘成大连通块。
+
+漏掉的第一个 `10` 在前景阶段并没有丢：
+
+```text
+bbox = (269, 242, 296, 273)
+classify_rank = 10
+score = 0.7785
+```
+
+真正拒绝它的是后续的 `table_context_ok()` 白牌上下文检查：
+
+```text
+ctx_white_full = 0.332
+ctx_white_top  = 0.524
+prompt_removed_overlap = 457
+```
+
+解释：
+
+- `ctx_white_full` 会从 rank 框向右、向下扩展，用来确认周围像真实白牌；
+- 这个 full window 吃进了“不出”按钮主体，所以白色比例被拉低到 `0.332`；
+- `ctx_white_top` 只看 rank 同高度附近，没有吃进按钮主体，仍有 `0.524`；
+- 按钮挖除区域和该候选的 full window 明显重叠，说明 full 白底变低是按钮遮挡造成的。
+
+所以问题不是“按钮挖除没起作用”，而是：
+
+```text
+按钮从 mask 里挖掉了，
+但原始 RGB 里的按钮仍然遮住白色牌面背景，
+导致 ctx_white_full 偏低。
+```
+
+### 修复
+
+文件：`recognize_card_ranks.py`
+
+涉及函数：
+
+- `suppress_action_prompt_buttons()`
+- `table_context_ok()`
+- `detect_table_ranks()`
+
+做法：
+
+1. `suppress_action_prompt_buttons(..., return_removed=True)` 返回 `prompt_removed_mask`，记录本帧哪些前景像素是按钮挖掉的。
+2. `detect_table_ranks()` 将 `prompt_removed_mask` 传给 `table_context_ok()`。
+3. `table_context_ok()` 在侧边低排候选中加入按钮遮挡特例：
+
+```python
+if prompt_removed_mask is not None and score >= 0.74 and ctx_white_top >= 0.50:
+    prompt_overlap = int(prompt_removed_mask[y0:ctx_y1, x0:ctx_x1].sum())
+    if prompt_overlap >= max(24, scaled(24, w)):
+        return True
+```
+
+这个放松很窄：
+
+- 候选必须在 side-seat lower row；
+- 分类分数要至少 `0.74`；
+- `ctx_white_top` 至少 `0.50`；
+- full context window 必须和按钮挖除区域明显重叠。
+
+没有按钮 overlap 的低白底候选不会因此放行。
+
+### 验证结果
+
+`frame_000054` 修复后：
+
+```text
+split   8 8 9 9 10 10
+outlier 8 8 9 9 10 10
+pattern 8 8 9 9 10 10
+```
+
+第一个 `10` 恢复为：
+
+```text
+rank=10
+score=0.7785
+bbox=(269, 242, 296, 273)
+```
