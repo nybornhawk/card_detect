@@ -473,3 +473,98 @@ left 8 8 9 9 10 10
 
 结论：  
 这个问题不适合继续放宽/收紧 `ctx_white`，因为候选本身来自真实牌面花色，不是按钮噪声。更合适的处理方式是把这种“花色局部像 rank”的形状加入 negative templates。
+
+## 7. frame_000001 上层 `7` 漏检
+
+### 现象
+
+第 1 帧 self 手牌里同一列实际有两张 `7`，但初始手牌只识别出下面那张。
+
+事件里的手牌缺少上层 `7`，导致 rank 统计少一张：
+
+```text
+实际：... 7 7 ...
+识别：... 7 ...
+```
+
+### 图像证据
+
+1) 第 1 帧 `7` 这一列的候选框。上层候选已经被切出来，但标签显示最高分类为 `K:0.366`，低于手牌阈值；下层 `7` 是 `7:0.935`。
+
+![frame1 7 column annotated](assets/issue_frame1_7_column_annotated.png)
+
+2) 实际送入 `classify_rank()` 的上层 `7` crop。可以看到 rank 窗口里带了牌叠边界线/遮挡残留。
+
+![frame1 7 candidate y472](assets/issue_frame1_7_candidate_y472.png)
+
+### 根因
+
+问题不在切牌起点。`detect_card_tops_for_edge()` 已经在 `edge_x=660` 找到了两个 top：
+
+```text
+tops = [470, 512]
+```
+
+两个候选窗口分别是：
+
+```text
+上层 7 bbox=(662, 472, 696, 518)
+下层 7 bbox=(662, 514, 696, 560)
+```
+
+分类分数如下：
+
+```text
+上层候选 top5:
+K      0.3665
+7      0.3360
+A      0.3119
+JOKER  0.3116
+4      0.3008
+
+下层候选:
+7      0.9355
+```
+
+`detect_hand_ranks()` 的 `min_score=0.42`，所以上层候选没有被误发成 `K`，而是直接被丢弃。根因是这张上层 `7` 的前景 mask 与现有 `7` 模板差异较大，模板覆盖不足。
+
+### 修复
+
+将第 1 帧上层低分 `7` 加入 rank 模板：
+
+```text
+templates/7_9.png
+```
+
+来源：
+
+```text
+frame_000001
+bbox=(662, 472, 696, 518)
+```
+
+生成方式沿用普通 rank 模板流程：
+
+```text
+extract_foreground_mask -> save_mask
+```
+
+### 验证结果
+
+新增模板后，同一 crop 的分类结果变为：
+
+```text
+classify_rank = 7
+score = 1.0
+```
+
+第 1 帧手牌检测结果恢复为两张 `7`：
+
+```text
+RAW_7_COL 7 1.0000 (662, 472, 696, 518)
+RAW_7_COL 7 0.9355 (662, 514, 696, 560)
+```
+
+修复后示意图：
+
+![frame1 7 column after template](assets/issue_frame1_7_column_after_template.png)

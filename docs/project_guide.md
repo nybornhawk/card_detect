@@ -365,6 +365,22 @@ detect_trump_rank(img, trump_templates, min_score=0.75)
 - `--trump-detect-delay-sec`：开局延迟若干帧后再读主牌；
 - `--trump-stable-frames`：同一主牌连续命中 N 帧才真正接受。
 
+默认值要和 `--fps` 一起理解。主牌最早稳定帧大致是：
+
+```text
+trump_delay_frames = round(trump_detect_delay_sec * fps)
+earliest_trump_stable_frame = trump_delay_frames + trump_stable_frames - 1
+```
+
+例如当前默认 `--fps=3.0`、`--trump-detect-delay-sec=2.3`、`--trump-stable-frames=2`：
+
+```text
+round(2.3 * 3.0) = 7
+7 + 2 - 1 = 8
+```
+
+所以主牌在第 7 帧开始读，第 8 帧连续命中 2 次后才接受。之前默认 `--trump-detect-delay-sec=6.0` 时，最早稳定帧会变成第 19 帧，这会把 `init_hand` 拖慢，即使手牌本身早就稳定了。
+
 ### 新增主牌模板的做法（标准流程）
 
 以 `4` 为例（本次问题）：
@@ -933,6 +949,25 @@ pending_init.signature = cards_signature(pending_init.cards)
 ```
 
 这样即使 `pending_init` 冻结得比较早，等 `trump_rank` 准备好后，`3*`、`6*`、`Q*` 这类红配标记也一定会补进最终发出的 `init_hand` 事件。
+
+### init_hand 慢发诊断
+
+如果看到类似：
+
+```json
+{"frame_id": 19, "type": "init_hand", "hand_snapshot_frame_id": 3, "trump_rank": "9"}
+```
+
+这通常表示手牌识别并不慢。`hand_snapshot_frame_id=3` 说明第 3 帧手牌已经稳定，事件拖到第 19 帧多半是因为 `init_hand` 在等 `trump_rank`。
+
+排查顺序：
+
+1. 看 `hand_snapshot_frame_id`：如果它很早，手牌稳定不是瓶颈。
+2. 看 `trump_rank` 是否为空或很晚才出现。
+3. 计算 `round(trump_detect_delay_sec * fps) + trump_stable_frames - 1`，确认主牌最早稳定帧。
+4. 如果牌局第 8 帧主牌已清晰，默认参数应接近 `--trump-detect-delay-sec=2.3 --fps=3.0 --trump-stable-frames=2`。
+
+`init_hand_timeout_fallback` 不能早于主牌最早可能稳定的帧，否则会在主牌刚开始识别但还没攒够稳定帧时，提前发出 `trump_rank=""` 的 `init_hand`。
 
 ## 16. 玩家分区
 

@@ -813,7 +813,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--trump-detect-delay-sec",
         type=float,
-        default=6.0,
+        default=2.3,
         help="Delay seconds before reading top-left trump indicator (avoid opening animation noise).",
     )
     p.add_argument(
@@ -822,19 +822,19 @@ def parse_args() -> argparse.Namespace:
         default=2,
         help="Frames required before accepting detected trump rank.",
     )
-    p.add_argument("--fps", type=float, default=2.0, help="Capture fps in screen mode.")
-    p.add_argument("--stable-frames", type=int, default=3, help="Frames required for stable event.")
-    p.add_argument("--min-init-hand", type=int, default=12, help="Minimum hand cards to emit init_hand.")
+    p.add_argument("--fps", type=float, default=3.0, help="Capture fps in screen mode.")
+    p.add_argument("--stable-frames", type=int, default=2, help="Frames required for stable event.")
+    p.add_argument("--min-init-hand", type=int, default=17, help="Minimum hand cards to emit init_hand.")
     p.add_argument(
         "--init-hand-min-frame",
         type=int,
-        default=15,
+        default=5,
         help="Do not emit init_hand before this frame index (set 0 to disable).",
     )
     p.add_argument(
         "--init-hand-max-wait-frames",
         type=int,
-        default=17,
+        default=10,
         help=(
             "After snapshot is frozen, emit init_hand even if trump is unknown after this many frames "
             "(set <0 to disable timeout fallback)."
@@ -860,12 +860,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--frame-dir", default="", help="Offline mode: read frames from directory.")
     p.add_argument(
         "--save-frame-dir",
-        default="",
+        default="./replay/raw",
         help="Optional directory to save raw frames used for recognition.",
     )
     p.add_argument(
         "--save-debug-dir",
-        default="",
+        default="./replay/debug",
         help="Optional directory to save debug frames with detection boxes.",
     )
     p.add_argument("--max-frames", type=int, default=0, help="Stop after N frames (0 means unlimited).")
@@ -961,6 +961,7 @@ def main() -> None:
     trump_candidate = trump_rank or ""
     trump_candidate_cnt = 0
     trump_delay_frames = int(round(max(0.0, args.trump_detect_delay_sec) * max(0.1, args.fps)))
+    earliest_trump_stable_frame = trump_delay_frames + max(1, args.trump_stable_frames) - 1
     init_hand_done = False
     pending_init: Event | None = None
     pending_init_frame: np.ndarray | None = None
@@ -1086,8 +1087,11 @@ def main() -> None:
             frame_ready = frame_id >= max(0, args.init_hand_min_frame)
             wait_timeout = False
             if args.init_hand_max_wait_frames >= 0 and pending_init.hand_snapshot_frame_id is not None:
+                timeout_frame = pending_init.hand_snapshot_frame_id + args.init_hand_max_wait_frames
+                if not bool(args.trump_rank):
+                    timeout_frame = max(timeout_frame, earliest_trump_stable_frame)
                 wait_timeout = (
-                    frame_id - pending_init.hand_snapshot_frame_id >= args.init_hand_max_wait_frames
+                    frame_id >= timeout_frame
                 )
             if frame_ready and (trump_ready or wait_timeout):
                 if wait_timeout and not trump_ready:
