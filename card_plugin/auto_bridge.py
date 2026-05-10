@@ -7,6 +7,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from functools import partial
 from http import HTTPStatus
@@ -190,6 +191,12 @@ class BridgeHandler(SimpleHTTPRequestHandler):
 
     def __init__(self, *args: Any, directory: str | None = None, **kwargs: Any) -> None:
         super().__init__(*args, directory=str(PLUGIN_DIR), **kwargs)
+
+    def end_headers(self) -> None:
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
+        super().end_headers()
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -398,7 +405,12 @@ def main() -> None:
     start_recognizer(state, recognizer_cmd, server, stop_flag)
     tail_jsonl_events(state, jsonl_path, stop_flag, server)
 
-    url = f"http://{args.host}:{args.port}{args.open_path}"
+    open_suffix = f"_v={int(time.time())}"
+    if "?" in args.open_path:
+        open_path = f"{args.open_path}&{open_suffix}"
+    else:
+        open_path = f"{args.open_path}?{open_suffix}"
+    url = f"http://{args.host}:{args.port}{open_path}"
     print(f"[bridge] serving card_plugin at: {url}", flush=True)
     print("[bridge] waiting for recognizer events...", flush=True)
     if args.open_browser:

@@ -1020,7 +1020,12 @@ def main() -> None:
                 ):
                     trump_rank = detected_rank
 
-        hand_base_results = detect_hand_ranks(frame, templates)
+        hand_base_results = detect_hand_ranks(
+            frame,
+            templates,
+            negative_templates=negative_templates,
+            negative_min_score=args.negative_min_score,
+        )
         hand_results = smooth_column_predictions(
             mark_wildcards(frame, hand_base_results, mode="hand", trump_rank=trump_rank)
         )

@@ -568,3 +568,67 @@ RAW_7_COL 7 0.9355 (662, 514, 696, 560)
 修复后示意图：
 
 ![frame1 7 column after template](assets/issue_frame1_7_column_after_template.png)
+
+---
+
+## 8. init_hand 手里多出一张普通 `10`（实为“逢人配”竖字触发伪牌头）
+
+### 现象
+
+- 在一局 `trump_rank=10` 的开局里，`init_hand` 识别为：
+  - `10` 普通牌 `3` 张
+  - `10*`（红配）`1` 张
+- 实际手牌应为：
+  - `10` 普通牌 `2` 张
+  - `10*`（红配）`1` 张
+
+对应事件（节选）：
+```json
+{"type":"init_hand","frame_id":8,"hand_snapshot_frame_id":3,"signature":"... 10 10 10 10* ..."}
+```
+
+### 图像定位（本次真实样本）
+
+1) 同一列检测到了两个“牌头”  
+上方是真牌头，下面是伪牌头（红线）。伪牌头进入 rank 裁窗后被误识别成普通 `10`。
+
+![false top overlay](assets/explain_false_top_frame3_overlay.png)
+
+2) 触发伪牌头的条带评分曲线（触发条带 `x=[176,184)`）  
+可见在 `y=553` 发生了 `prev<0.35 && cur>=0.75` 的跳变，并且 lookahead 均值满足阈值。
+
+![false top strip score](assets/explain_false_top_frame3_strip.png)
+
+3) 二值条带可视化  
+在下方又形成了一段白块结构，导致算法把它当成“新一张牌的顶部”。
+
+![false top mask strip](assets/explain_false_top_frame3_mask_strip.png)
+
+### 根因
+
+- 问题不在 wildcard 标注，而在手牌顶点检测 `detect_card_tops_for_edge()`：
+  - 同列出现 `tops=[512,553]`
+  - `y=553` 是伪牌头（来自“逢人配”竖字/边缘结构）
+- 伪牌头对应裁窗 `bbox=(158,555,192,601)`，分类为普通 `10`，分数约 `0.4536`；
+- 该分数仍高于手牌阈值 `min_score=0.42`，因此被保留，最终导致普通 `10` 多 1 张。
+
+### 修复方案
+
+采用负样本拦截（negative template）：
+
+1. 从误检裁窗提取 mask，新增负样本：
+   - `negative_templates/NEG_SELF_FAKE_TOP_10_1.png`
+2. 将 negative 过滤从“仅桌牌”扩展到“手牌也生效”：
+   - `detect_hand_ranks(..., negative_templates, negative_min_score)` 增加负样本过滤
+   - `realtime_card_events.py` 中手牌调用链同步传入 `negative_templates`
+
+### 验证结果
+
+使用 `frame_000003`（即 `init_hand` 快照帧）复测：
+
+- 修复前：`n=28`，普通 `10` 为 `3` 张，`10*` 为 `1` 张
+- 修复后：`n=27`，普通 `10` 为 `2` 张，`10*` 为 `1` 张（与真实手牌一致）
+
+结论：  
+本 issue 的核心不是“伪牌头出现”（允许出现），而是“伪牌头裁窗未被拦截”。  
+通过负样本 + 手牌链路负过滤后，可稳定消除该类误检。

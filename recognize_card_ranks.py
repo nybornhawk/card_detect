@@ -1963,7 +1963,11 @@ def smooth_column_predictions(results: List[DetectResult]) -> List[DetectResult]
 
 
 def detect_hand_ranks(
-    img: np.ndarray, templates: Dict[str, List[np.ndarray]], min_score: float = 0.42
+    img: np.ndarray,
+    templates: Dict[str, List[np.ndarray]],
+    min_score: float = 0.42,
+    negative_templates: List[np.ndarray] | None = None,
+    negative_min_score: float = 0.86,
 ) -> List[DetectResult]:
     h, w = img.shape[:2]
     white_mask, y0, _, edges = find_hand_card_edges(img)
@@ -1978,18 +1982,24 @@ def detect_hand_ranks(
     win_w = max(16, scaled(RANK_WIN_W, w))
     win_h = max(24, scaled(RANK_WIN_H, w))
 
+    negatives = negative_templates or []
     results: List[DetectResult] = []
     for edge_x, top_y in starts:
         x0 = min(w - 1, edge_x + scaled(2, w))
         y0_abs = min(h - 1, top_y + scaled(2, w))
         x1 = min(w, x0 + win_w)
         y1 = min(h, y0_abs + win_h)
-        pred = classify_rank(img[y0_abs:y1, x0:x1], templates)
+        crop = img[y0_abs:y1, x0:x1]
+        pred = classify_rank(crop, templates)
         if pred is None:
             continue
         rank, score = pred
         if score < min_score:
             continue
+        if negatives:
+            neg_score = negative_template_score(crop, negatives)
+            if neg_score >= negative_min_score:
+                continue
         results.append(DetectResult(rank=rank, score=score, bbox=(x0, y0_abs, x1, y1)))
 
     return results
@@ -2085,7 +2095,12 @@ def main() -> None:
             img, trump_templates, min_score=args.trump_min_score
         )
 
-    hand_base_results = detect_hand_ranks(img, templates)
+    hand_base_results = detect_hand_ranks(
+        img,
+        templates,
+        negative_templates=negative_templates,
+        negative_min_score=args.negative_min_score,
+    )
     results = smooth_column_predictions(
         mark_wildcards(img, hand_base_results, mode="hand", trump_rank=trump_rank)
     )

@@ -44,6 +44,7 @@ const state = {
   handQuickDraft: "",
   handQuickSuppressInputReset: false,
   lastOutsideByKey: null,
+  handStageSingleGapSnapshot: null,
   panelHidden: {
     events: false,
     viz: false,
@@ -199,6 +200,19 @@ function handToQuickText(hand) {
   return out;
 }
 
+function buildHandStageSingleGapSnapshot() {
+  if (!state.initialHand) return null;
+  const trackedRanks = getBoardRowKeys(state.mainRank).filter((r) => STANDARD_RANKS.includes(r));
+  const singles = trackedRanks.filter((r) => (state.initialHand[r] || 0) === 1);
+  const gaps = trackedRanks.filter((r) => (state.initialHand[r] || 0) === 0);
+  const outside = {};
+  for (const r of trackedRanks) {
+    const total = getTotalForKey(r, state.mainRank);
+    outside[r] = Math.max(0, total - (state.initialHand[r] || 0));
+  }
+  return { singles, gaps, outside };
+}
+
 function eventToTimelineTextLine(ev) {
   if (ev.type === "play") {
     return `${PLAYER_NAMES[ev.player]}出牌: ${ev.raw || ev.cards.join("")}`;
@@ -328,6 +342,7 @@ function restoreLastGameFromStorage() {
   if (total !== 27) return false;
 
   state.initialHand = { ...hand };
+  state.handStageSingleGapSnapshot = buildHandStageSingleGapSnapshot();
   state.started = true;
 
   const eventsJson = safeStorageGet(STORAGE_KEYS.eventsJson);
@@ -590,6 +605,7 @@ function onMainRankChange() {
   state.started = false;
   state.events = [];
   state.initialHand = null;
+  state.handStageSingleGapSnapshot = null;
   resetReplayState(0);
   buildHandGrid();
   updateHandSummary();
@@ -728,6 +744,7 @@ function startFromCurrentHand() {
   }
 
   state.initialHand = { ...hand };
+  state.handStageSingleGapSnapshot = buildHandStageSingleGapSnapshot();
   state.started = true;
   state.events = [];
   resetReplayState(0);
@@ -742,6 +759,7 @@ function resetAll() {
   state.mainRank = "2";
   state.events = [];
   state.initialHand = null;
+  state.handStageSingleGapSnapshot = null;
   if (els.mainRank) {
     els.mainRank.value = "2";
   }
@@ -1704,6 +1722,7 @@ function renderIdle() {
   els.jokerBox.textContent = "";
   els.handsViz.innerHTML = "开始计牌后，这里会展示全员4家的余牌可视化（确定值或?）。";
   state.lastOutsideByKey = null;
+  state.handStageSingleGapSnapshot = null;
 }
 
 function renderReplayControls() {
@@ -1854,19 +1873,24 @@ function inferHintForRank(rankKey, remaining, est) {
 }
 
 function renderSinglesAndGaps(gs) {
-  const normalRanks = getBoardRowKeys(state.mainRank).filter((r) => STANDARD_RANKS.includes(r) && r !== state.mainRank);
-  const singles = normalRanks.filter((r) => (gs.currentMyHand[r] || 0) === 1);
-  const gaps = normalRanks.filter((r) => (gs.currentMyHand[r] || 0) === 0);
+  const snapshot = state.handStageSingleGapSnapshot || buildHandStageSingleGapSnapshot();
+  if (!snapshot) {
+    els.singleGapBox.innerHTML = "单张: -<br />断牌: -";
+    return;
+  }
+  state.handStageSingleGapSnapshot = snapshot;
+  const singles = snapshot.singles;
+  const gaps = snapshot.gaps;
 
   const singleHtml = singles.length
     ? singles
-        .map((r) => `${r}<span class="tag ${riskTagClass(gs.remainingOutside[r] || 0)}">外面${gs.remainingOutside[r] || 0}</span>`)
+        .map((r) => `${r}<span class="tag ${riskTagClass(snapshot.outside[r] || 0)}">外面${snapshot.outside[r] || 0}</span>`)
         .join(" ")
     : "无";
 
   const gapHtml = gaps.length
     ? gaps
-        .map((r) => `${r}<span class="tag ${riskTagClass(gs.remainingOutside[r] || 0)}">外面${gs.remainingOutside[r] || 0}</span>`)
+        .map((r) => `${r}<span class="tag ${riskTagClass(snapshot.outside[r] || 0)}">外面${snapshot.outside[r] || 0}</span>`)
         .join(" ")
     : "无";
 
