@@ -665,6 +665,12 @@ td.left {
   color: var(--danger);
 }
 
+.tag-bomb-hit {
+  background: #f03e3e;
+  border-color: #c92a2a;
+  color: #fff;
+}
+
 .joker-box,
 .players-box {
   margin-top: 10px;

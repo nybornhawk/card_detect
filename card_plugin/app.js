@@ -1350,6 +1350,26 @@ function canFormBomb(cards) {
   return canFormFourJokersBomb(cards) || canFormSameRankBomb(cards);
 }
 
+function inferBombPointRank(cards) {
+  if (!cards || cards.length < 4) return null;
+  if (canFormFourJokersBomb(cards)) return null;
+  const { wildCount, fixedCounts, fixedKeys } = getWildcardMeta(cards);
+  if (fixedKeys.some((k) => isJokerKey(k))) return null;
+  for (const target of STANDARD_RANKS) {
+    let ok = true;
+    for (const key of fixedKeys) {
+      if (key !== target) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) continue;
+    const need = cards.length - (fixedCounts[target] || 0);
+    if (need === wildCount) return target;
+  }
+  return null;
+}
+
 function getStraightRankKeys(cards) {
   if (!cards || cards.length < 5 || cards.length > STANDARD_RANKS.length) return null;
   const { fixedCounts, fixedKeys } = getWildcardMeta(cards);
@@ -1515,6 +1535,7 @@ function computeGameState(eventLimit = state.events.length) {
     partner: {},
     down: {},
   };
+  const bombRanksSeen = new Set();
 
   const warnings = [];
   let lastSingleLead = null;
@@ -1524,6 +1545,13 @@ function computeGameState(eventLimit = state.events.length) {
   for (let i = 0; i < activeEvents.length; i += 1) {
     const ev = activeEvents[i];
     if (ev.type === "play") {
+      const combo = validatePlayCombo(ev.cards);
+      if (combo.ok && combo.type === "bomb") {
+        const bombRank = inferBombPointRank(ev.cards);
+        if (bombRank) {
+          bombRanksSeen.add(bombRank);
+        }
+      }
       if (lastPlayPlayer) {
         const impliedPassers = getPlayersBetweenInTurnCycle(lastPlayPlayer, ev.player);
         for (const passer of impliedPassers) {
@@ -1601,6 +1629,7 @@ function computeGameState(eventLimit = state.events.length) {
     playRankCounts,
     finishOrder,
     finishInfo,
+    bombRanksSeen,
     activeEventCount: limit,
     warnings,
   };
@@ -1881,16 +1910,23 @@ function renderSinglesAndGaps(gs) {
   state.handStageSingleGapSnapshot = snapshot;
   const singles = snapshot.singles;
   const gaps = snapshot.gaps;
+  const bombRanksSeen = gs.bombRanksSeen || new Set();
+
+  const renderTag = (rank) => {
+    const outsideNow = Math.max(0, Number(gs.remainingOutside[rank] || 0));
+    const cls = bombRanksSeen.has(rank) ? "tag-bomb-hit" : riskTagClass(outsideNow);
+    return `${rank}<span class="tag ${cls}">外面${outsideNow}</span>`;
+  };
 
   const singleHtml = singles.length
     ? singles
-        .map((r) => `${r}<span class="tag ${riskTagClass(snapshot.outside[r] || 0)}">外面${snapshot.outside[r] || 0}</span>`)
+        .map((r) => renderTag(r))
         .join(" ")
     : "无";
 
   const gapHtml = gaps.length
     ? gaps
-        .map((r) => `${r}<span class="tag ${riskTagClass(snapshot.outside[r] || 0)}">外面${snapshot.outside[r] || 0}</span>`)
+        .map((r) => renderTag(r))
         .join(" ")
     : "无";
 
