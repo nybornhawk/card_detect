@@ -25,6 +25,10 @@
       <div class="compact-extra">
         <button id="loadDemoBtn" type="button" class="ghost">加载最后一局</button>
         <button id="resetBtn" type="button" class="ghost">重置全部</button>
+        <div id="panelRestoreRow" class="panel-restore-row">
+          <button id="showEventsPanelBtn" type="button" class="ghost hidden">显示事件录入</button>
+          <button id="showVizPanelBtn" type="button" class="ghost hidden">显示全员余牌可视化</button>
+        </div>
         <div id="singleGapBox" class="single-gap"></div>
       </div>
       <div class="compact-hidden">
@@ -35,8 +39,11 @@
     </section>
 
     <div class="focus-row">
-    <section class="panel events">
-      <h2>3) 事件录入</h2>
+    <section id="eventsPanel" class="panel events">
+      <div class="panel-titlebar">
+        <h2>3) 事件录入</h2>
+        <button id="closeEventsPanelBtn" type="button" class="panel-close-btn" title="关闭事件录入面板" aria-label="关闭事件录入面板">×</button>
+      </div>
       <div class="event-mode">
         <label><input type="radio" name="eventType" value="play" checked /> 出牌</label>
         <label><input type="radio" name="eventType" value="pass" /> 过牌</label>
@@ -158,7 +165,10 @@
     </div>
 
     <section id="vizPanel" class="panel log">
-      <h2>5) 全员余牌可视化</h2>
+      <div class="panel-titlebar">
+        <h2>5) 全员余牌可视化</h2>
+        <button id="closeVizPanelBtn" type="button" class="panel-close-btn" title="关闭全员余牌可视化面板" aria-label="关闭全员余牌可视化面板">×</button>
+      </div>
       <div id="handsViz" class="hands-viz"></div>
     </section>
 

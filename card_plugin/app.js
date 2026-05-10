@@ -23,6 +23,8 @@ const STORAGE_KEYS = {
   mainHandTxt: "gd_last_main_hand_txt",
   timelineTxt: "gd_last_timeline_txt",
   eventsJson: "gd_last_events_json",
+  panelEventsHidden: "gd_panel_events_hidden",
+  panelVizHidden: "gd_panel_viz_hidden",
 };
 const HIGH_ACE_STRAIGHT_ORDER = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"];
 const LOW_ACE_STRAIGHT_ORDER = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"];
@@ -42,9 +44,14 @@ const state = {
   handQuickDraft: "",
   handQuickSuppressInputReset: false,
   lastOutsideByKey: null,
+  panelHidden: {
+    events: false,
+    viz: false,
+  },
 };
 
 const els = {
+  layout: document.querySelector("main.layout"),
   mainRank: document.getElementById("mainRank"),
   handGrid: document.getElementById("handGrid"),
   handQuickInput: document.getElementById("handQuickInput"),
@@ -54,7 +61,12 @@ const els = {
   loadDemoBtn: document.getElementById("loadDemoBtn"),
   resetBtn: document.getElementById("resetBtn"),
   singleGapBox: document.getElementById("singleGapBox"),
+  panelRestoreRow: document.getElementById("panelRestoreRow"),
+  showEventsPanelBtn: document.getElementById("showEventsPanelBtn"),
+  showVizPanelBtn: document.getElementById("showVizPanelBtn"),
 
+  eventsPanel: document.getElementById("eventsPanel"),
+  closeEventsPanelBtn: document.getElementById("closeEventsPanelBtn"),
   playForm: document.getElementById("playForm"),
   passForm: document.getElementById("passForm"),
   voidForm: document.getElementById("voidForm"),
@@ -78,6 +90,8 @@ const els = {
   boardBody: document.querySelector("#boardTable tbody"),
   jokerBox: document.getElementById("jokerBox"),
   playersBox: document.getElementById("playersBox"),
+  closeVizPanelBtn: document.getElementById("closeVizPanelBtn"),
+  vizPanel: document.getElementById("vizPanel"),
   handsViz: document.getElementById("handsViz"),
   logList: document.getElementById("logList"),
   replayStartBtn: document.getElementById("replayStartBtn"),
@@ -98,6 +112,8 @@ const els = {
 function init() {
   fillMainRankSelect();
   buildHandGrid();
+  restorePanelVisibility();
+  applyPanelVisibility();
   bindEvents();
   updateHandSummary();
   renderAll();
@@ -117,6 +133,42 @@ function safeStorageGet(key) {
   } catch (_) {
     return null;
   }
+}
+
+function restorePanelVisibility() {
+  state.panelHidden.events = safeStorageGet(STORAGE_KEYS.panelEventsHidden) === "1";
+  state.panelHidden.viz = safeStorageGet(STORAGE_KEYS.panelVizHidden) === "1";
+}
+
+function persistPanelVisibility() {
+  safeStorageSet(STORAGE_KEYS.panelEventsHidden, state.panelHidden.events ? "1" : "0");
+  safeStorageSet(STORAGE_KEYS.panelVizHidden, state.panelHidden.viz ? "1" : "0");
+}
+
+function applyPanelVisibility() {
+  if (els.layout) {
+    els.layout.classList.toggle("panel-events-hidden", state.panelHidden.events);
+    els.layout.classList.toggle("panel-viz-hidden", state.panelHidden.viz);
+  }
+  if (els.eventsPanel) {
+    els.eventsPanel.classList.toggle("panel-hidden", state.panelHidden.events);
+  }
+  if (els.vizPanel) {
+    els.vizPanel.classList.toggle("panel-hidden", state.panelHidden.viz);
+  }
+  if (els.showEventsPanelBtn) {
+    els.showEventsPanelBtn.classList.toggle("hidden", !state.panelHidden.events);
+  }
+  if (els.showVizPanelBtn) {
+    els.showVizPanelBtn.classList.toggle("hidden", !state.panelHidden.viz);
+  }
+}
+
+function setPanelHidden(panelName, hidden) {
+  if (panelName !== "events" && panelName !== "viz") return;
+  state.panelHidden[panelName] = !!hidden;
+  persistPanelVisibility();
+  applyPanelVisibility();
 }
 
 function handToReadableText(hand, mainRank) {
@@ -417,6 +469,18 @@ function bindEvents() {
   }
   if (els.closeTimelineImportBtn) {
     els.closeTimelineImportBtn.addEventListener("click", closeTimelineImportDialog);
+  }
+  if (els.closeEventsPanelBtn) {
+    els.closeEventsPanelBtn.addEventListener("click", () => setPanelHidden("events", true));
+  }
+  if (els.closeVizPanelBtn) {
+    els.closeVizPanelBtn.addEventListener("click", () => setPanelHidden("viz", true));
+  }
+  if (els.showEventsPanelBtn) {
+    els.showEventsPanelBtn.addEventListener("click", () => setPanelHidden("events", false));
+  }
+  if (els.showVizPanelBtn) {
+    els.showVizPanelBtn.addEventListener("click", () => setPanelHidden("viz", false));
   }
 }
 

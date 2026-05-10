@@ -118,6 +118,34 @@ h2 {
   color: #4a2f1f;
 }
 
+.panel-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.panel-titlebar h2 {
+  margin: 0;
+}
+
+.panel-close-btn {
+  min-width: 30px;
+  min-height: 30px;
+  line-height: 1;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid #d6bfa3;
+  background: #fff;
+  color: #7c4a2f;
+  font-size: 20px;
+}
+
+.panel-close-btn:hover {
+  background: #fff4e6;
+}
+
 #boardPanel .board-head {
   display: flex;
   align-items: flex-start;
@@ -197,6 +225,11 @@ h2 {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.panel-restore-row {
+  display: flex;
+  gap: 6px;
 }
 
 .hand-quick {
@@ -465,6 +498,10 @@ button.ghost {
 
 .hidden {
   display: none;
+}
+
+.panel-hidden {
+  display: none !important;
 }
 
 .table-wrap {
@@ -828,13 +865,37 @@ td.left {
 
 @media (min-width: 1280px) {
   .layout {
-    grid-template-columns: minmax(300px, 0.73fr) minmax(520px, 1fr) minmax(710px, 1.5fr);
+    grid-template-columns: minmax(300px, 0.8fr) minmax(620px, 1.42fr) minmax(420px, 1fr);
     grid-template-areas:
       "hero hero hero"
       "setup setup setup"
-      "timeline events board"
-      "timeline viz board";
+      "timeline board events"
+      "timeline board viz";
     align-items: start;
+  }
+
+  .layout.panel-events-hidden {
+    grid-template-areas:
+      "hero hero hero"
+      "setup setup setup"
+      "timeline board board"
+      "timeline board viz";
+  }
+
+  .layout.panel-viz-hidden {
+    grid-template-areas:
+      "hero hero hero"
+      "setup setup setup"
+      "timeline board events"
+      "timeline board board";
+  }
+
+  .layout.panel-events-hidden.panel-viz-hidden {
+    grid-template-areas:
+      "hero hero hero"
+      "setup setup setup"
+      "timeline board board"
+      "timeline board board";
   }
 
   .hero {
@@ -866,13 +927,13 @@ td.left {
   }
 
   #timelinePanel #logList {
-    max-height: 640px;
+    max-height: 740px;
     overflow: auto;
     padding-right: 8px;
   }
 
   #boardPanel .table-wrap {
-    max-height: 705px;
+    max-height: 810px;
     overflow: auto;
   }
 

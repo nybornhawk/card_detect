@@ -10,6 +10,11 @@
 python card_plugin/auto_bridge.py --open-browser --bbox 0,0,1119,696 --clear-replay
 ```
 
+```powershell
+python card_plugin/auto_bridge.py --open-browser --bbox 0,0,1119,696 --clear-replay --detail-log replay/debug/detail_log.txt
+```
+
+
 说明：
 - 该命令会同时做两件事：
   - 启动识别进程（内部调用 `realtime_card_events.py`）
