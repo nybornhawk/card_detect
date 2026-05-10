@@ -1,3 +1,5 @@
+python realtime_card_events.py --bbox 0,0,1119,696 --jsonl - --clear-replay
+
 python realtime_card_events.py --bbox 0,0,1119,696 --jsonl - --save-frame-dir .\replay\raw --save-debug-dir .\replay\debug --stable-frames 2  --clear-replay
 
 流程: detect -> crop -> mask -> compare?

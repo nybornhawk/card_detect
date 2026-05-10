@@ -1,0 +1,208 @@
+﻿<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>掼蛋计牌可视化</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="bg-shape shape-a"></div>
+  <div class="bg-shape shape-b"></div>
+  <main class="layout">
+    <header class="hero">
+      <h1>掼蛋计牌可视化</h1>
+      <p>按你的手牌与每轮出牌，动态推算外面剩余、断牌与王分布</p>
+    </header>
+
+    <section class="panel setup compact-deal">
+      <div class="compact-deal-row">
+        <label for="mainRank">本局主牌点数</label>
+        <select id="mainRank"></select>
+        <input id="handQuickInput" type="text" placeholder="快速粘贴手牌串: 例 334455...XYH (X大王/Y小王/H红桃主牌)" />
+        <button id="calcInitBtn" type="button">开始计牌</button>
+      </div>
+      <div class="compact-extra">
+        <button id="loadDemoBtn" type="button" class="ghost">加载最后一局</button>
+        <button id="resetBtn" type="button" class="ghost">重置全部</button>
+        <div id="singleGapBox" class="single-gap"></div>
+      </div>
+      <div class="compact-hidden">
+        <button id="parseHandBtn" type="button" class="ghost">按手牌串填充</button>
+        <span id="handSummary" class="summary"></span>
+        <div id="handGrid" class="hand-grid"></div>
+      </div>
+    </section>
+
+    <div class="focus-row">
+    <section class="panel events">
+      <h2>3) 事件录入</h2>
+      <div class="event-mode">
+        <label><input type="radio" name="eventType" value="play" checked /> 出牌</label>
+        <label><input type="radio" name="eventType" value="pass" /> 过牌</label>
+        <label><input type="radio" name="eventType" value="void" /> 断牌标记</label>
+        <label><input type="radio" name="eventType" value="fix" /> 冲突修正(+1)</label>
+      </div>
+
+      <div id="playForm" class="play-nine-grid">
+        <div class="play-cell empty"></div>
+        <div class="play-cell">
+          <div class="play-slot">
+            <label for="playPartnerInput">对家出牌串</label>
+            <input id="playPartnerInput" type="text" placeholder="例: 667788 / 单Q / 3333H / Y / X" />
+          </div>
+        </div>
+        <div class="play-cell empty"></div>
+
+        <div class="play-cell">
+          <div class="play-slot">
+            <label for="playUpInput">上家出牌串</label>
+            <input id="playUpInput" type="text" placeholder="例: 667788 / 单Q / 3333H / Y / X" />
+          </div>
+        </div>
+        <div class="play-cell empty"></div>
+        <div class="play-cell">
+          <div class="play-slot">
+            <label for="playDownInput">下家出牌串</label>
+            <input id="playDownInput" type="text" placeholder="例: 667788 / 单Q / 3333H / Y / X" />
+          </div>
+        </div>
+
+        <div class="play-cell empty"></div>
+        <div class="play-cell">
+          <div class="play-slot">
+            <label for="playSelfInput">我出牌串</label>
+            <input id="playSelfInput" type="text" placeholder="例: 667788 / 单Q / 3333H / Y / X" />
+          </div>
+        </div>
+        <div class="play-cell empty"></div>
+      </div>
+      <p class="hint">在对应输入框按 <code>Enter</code> 直接录入；也可一次填多个框后点“添加事件”。</p>
+
+      <div class="event-form hidden" id="passForm">
+        <label>过牌玩家
+          <select id="passPlayerSelect">
+            <option value="up">上家</option>
+            <option value="partner">对家</option>
+            <option value="down">下家</option>
+            <option value="self">我</option>
+          </select>
+        </label>
+        <label>备注
+          <input id="passNoteInput" type="text" placeholder="例: 要不起 / 不压盟友 / 保牌" />
+        </label>
+      </div>
+
+      <div class="event-form hidden" id="voidForm">
+        <label>玩家
+          <select id="voidPlayerSelect">
+            <option value="up">上家</option>
+            <option value="partner">对家</option>
+            <option value="down">下家</option>
+          </select>
+        </label>
+        <label>断牌点数
+          <input id="voidInput" type="text" placeholder="例: Q / Y / X / H / 10J" />
+        </label>
+        <label>备注
+          <input id="voidNoteInput" type="text" placeholder="例: 对家要不起主牌" />
+        </label>
+      </div>
+
+      <div class="event-form hidden" id="fixForm">
+        <label>玩家
+          <select id="fixPlayerSelect">
+            <option value="up">上家</option>
+            <option value="partner">对家</option>
+            <option value="down">下家</option>
+          </select>
+        </label>
+        <label>纠正点数
+          <input id="fixInput" type="text" placeholder="例: 10 / Q / 667(表示6+2,7+1)" />
+        </label>
+        <label>备注
+          <input id="fixNoteInput" type="text" placeholder="例: 后续发现其拆牌/顺子占牌" />
+        </label>
+      </div>
+
+      <div class="event-actions">
+        <button id="addEventBtn" type="button">添加事件</button>
+        <button id="undoBtn" type="button" class="ghost">撤销上一步</button>
+      </div>
+      <p id="eventMsg" class="hint"></p>
+    </section>
+
+    <section id="boardPanel" class="panel board">
+      <div class="board-head">
+        <h2>4) 动态计牌面板</h2>
+        <div id="playersBox" class="players-box"></div>
+      </div>
+      <div class="table-wrap">
+        <table id="boardTable">
+          <thead>
+            <tr>
+              <th>点数</th>
+              <th>外面</th>
+              <th>我</th>
+              <th>上家</th>
+              <th>对家</th>
+              <th>下家</th>
+              <th>推断提示</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div id="jokerBox" class="joker-box"></div>
+    </section>
+    </div>
+
+    <section id="vizPanel" class="panel log">
+      <h2>5) 全员余牌可视化</h2>
+      <div id="handsViz" class="hands-viz"></div>
+    </section>
+
+    <section id="timelinePanel" class="panel log">
+      <h2>6) 事件时间线</h2>
+      <div class="replay-bar">
+        <div class="replay-controls">
+          <button id="replayStartBtn" type="button" class="ghost">首步</button>
+          <button id="replayPrevBtn" type="button" class="ghost">上一步</button>
+          <button id="replayPlayBtn" type="button">播放</button>
+          <button id="replayNextBtn" type="button" class="ghost">下一步</button>
+          <button id="replayEndBtn" type="button" class="ghost">最新</button>
+          <button id="openTimelineImportBtn" type="button" class="ghost">按文本导入</button>
+        </div>
+        <div class="replay-slider-wrap">
+          <input id="replaySlider" type="range" min="0" max="0" value="0" step="1" />
+          <span id="replayStatus" class="summary">开始计牌后可回放。</span>
+        </div>
+        <label class="replay-speed">
+          回放速度
+          <select id="replaySpeedSelect">
+            <option value="500">快</option>
+            <option value="900" selected>中</option>
+            <option value="1400">慢</option>
+          </select>
+        </label>
+      </div>
+      <ol id="logList"></ol>
+    </section>
+  </main>
+
+  <dialog id="timelineImportDialog" class="timeline-dialog">
+    <div class="timeline-dialog-body">
+      <h3>按文本导入事件时间线</h3>
+      <p class="hint">默认已载入最后一局事件时间线。支持“我/上家/对家/下家 + 出牌/过牌/断牌/修正”，以及 <code>→</code> 说明行。</p>
+      <textarea id="timelineImportTextarea" rows="14" placeholder="例如: 对家出牌: 45678"></textarea>
+      <div class="timeline-dialog-actions">
+        <button id="applyTimelineImportBtn" type="button">导入并覆盖</button>
+        <button id="closeTimelineImportBtn" type="button" class="ghost">取消</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="./app.js"></script>
+  <script src="./bridge_client.js"></script>
+</body>
+</html>
