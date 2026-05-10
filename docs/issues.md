@@ -347,3 +347,129 @@ rank=10
 score=0.7785
 bbox=(269, 242, 296, 273)
 ```
+
+---
+
+## 6. frame_000056：left `10♠` 花色下半部分误检为 `self:4`
+
+### 现象
+
+事件日志出现：
+
+```json
+{"frame_id": 56, "type": "play", "player": "self", "signature": "4", "confidence": 0.5858}
+```
+
+但画面上 self 没有出牌。真实桌面状态是 left 仍在展示上一手：
+
+```text
+left = 8 8 9 9 10 10
+self = 空
+```
+
+### 图像证据
+
+1) 误检位置总览。红框是被识别成 `4` 的区域；绿框是 left 最后一张 `10♠`；黄色竖线是 self 归属区的左边界，橙色横线是 table/hand 分界。
+
+![frame56 self4 annotated](assets/issue_frame56_self4_annotated.png)
+
+2) 实际送入 `classify_rank()` 的 crop。它位于 left `10♠` 的大黑桃花色右下部分。
+
+![frame56 self4 crop on original](assets/issue_frame56_self4_crop_on_original.png)
+
+3) crop 放大图和 top scores。
+
+![frame56 self4 crop enlarged](assets/issue_frame56_self4_crop_enlarged.png)
+
+4) 实际用于模板匹配的前景 mask。
+
+![frame56 self4 mask enlarged](assets/issue_frame56_self4_mask_enlarged.png)
+
+### 根因
+
+误检候选：
+
+```text
+bbox = (334, 292, 358, 330)
+center = (346, 311)
+classify_rank = 4
+score = 0.5858
+```
+
+这个区域不是点数 rank，而是 left 最后一张 `10♠` 的大黑桃花色下半部分。由于 crop 比较窄，前景 mask 归一化后和 `4` 模板的 IoU 最高：
+
+```text
+4     0.5858
+Q     0.5229
+10    0.5112
+JOKER 0.4945
+6     0.4855
+```
+
+它被归到 self 的原因是空间边界刚好卡线：
+
+```text
+cx = 346
+self_x_min = 0.30w = 335.7
+```
+
+所以 `detect_seat_for_table_card()` 认为它属于 self。与此同时：
+
+```text
+y0 = 292
+table_hand_split_y ≈ 299
+```
+
+它又刚好在手牌泄漏过滤线之上，没有被 `split_table_by_seat()` 的 hand-area guard 删掉。
+
+完整链路：
+
+```text
+left 10♠ 大黑桃花色下半部分
+-> 被当作 table 连通块候选
+-> 裁剪后误分类为 4
+-> bbox 中心点越过 0.30w，归属到 self
+-> y0 又刚好在 table/hand split 上方
+-> 输出 self:4
+```
+
+### 修复
+
+将这个具体误检 crop 加入 negative template：
+
+```text
+negative_templates/NEG_SPADE_10S_SELF4_1.png
+```
+
+来源：
+
+```text
+frame_000056
+bbox=(334, 292, 358, 330)
+```
+
+negative template 使用同样的前景 mask 流程：
+
+```text
+extract_foreground_mask -> normalize_mask -> negative_template_score
+```
+
+这样它会在 `detect_table_ranks()` 最后的 negative filtering 阶段被过滤。
+
+### 验证结果
+
+不使用 negative template：
+
+```text
+self 4 [('4', 0.586, (334, 292, 358, 330))]
+```
+
+使用 negative template 后：
+
+```text
+self []
+left 8 8 9 9 10 10
+```
+
+结论：  
+这个问题不适合继续放宽/收紧 `ctx_white`，因为候选本身来自真实牌面花色，不是按钮噪声。更合适的处理方式是把这种“花色局部像 rank”的形状加入 negative templates。
