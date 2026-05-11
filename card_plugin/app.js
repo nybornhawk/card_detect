@@ -733,14 +733,14 @@ function startFromCurrentHand() {
   const quickText = (els.handQuickInput?.value || "").trim();
   if (quickText) {
     const ok = fillHandByQuickText();
-    if (!ok) return;
+    if (!ok) return false;
   }
 
   const hand = getHandFromInputs();
   const total = sum(Object.values(hand));
   if (total !== 27) {
     setMsg(`手牌总数必须是27张，当前是${total}张。`, "error");
-    return;
+    return false;
   }
 
   state.initialHand = { ...hand };
@@ -752,6 +752,7 @@ function startFromCurrentHand() {
   persistTimelineText(state.events);
   renderAll();
   setMsg("已开始计牌。接下来可以逐轮录入出牌与断牌标记。", "ok");
+  return true;
 }
 
 function resetAll() {
@@ -2114,6 +2115,11 @@ function setMsg(msg, level = "ok") {
 function sum(arr) {
   return arr.reduce((acc, v) => acc + Number(v || 0), 0);
 }
+
+// Bridge helper: allow bridge_client.js to verify whether game really started.
+window.__gd_is_started = function () {
+  return !!(state.started && state.initialHand);
+};
 
 init();
 

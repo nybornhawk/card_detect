@@ -843,6 +843,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--stable-frames", type=int, default=2, help="Frames required for stable event.")
     p.add_argument("--min-init-hand", type=int, default=17, help="Minimum hand cards to emit init_hand.")
     p.add_argument(
+        "--init-hand-target-count",
+        type=int,
+        default=27,
+        help=(
+            "Target self-hand card count required before emitting init_hand. "
+            "Default 27 (full hand)."
+        ),
+    )
+    p.add_argument(
         "--init-hand-min-frame",
         type=int,
         default=5,
@@ -983,6 +992,10 @@ def main() -> None:
     pending_init: Event | None = None
     pending_init_frame: np.ndarray | None = None
     pending_init_hand_base_results: List[DetectResult] | None = None
+    init_hand_target_count = max(args.min_init_hand, min(27, args.init_hand_target_count))
+    init_incomplete_log_every_frames = max(6, int(round(max(0.1, args.fps) * 2.0)))
+    last_init_incomplete_log_frame = -10**9
+    last_init_incomplete_count = -1
     frame_id = 0
     event_id = 0
 
@@ -1083,30 +1096,85 @@ def main() -> None:
             )
 
         if not init_hand_done and len(hand_cards) >= args.min_init_hand:
-            if hand_latch.update("self", hand_sig) and pending_init is None:
-                # Freeze the first stable hand snapshot; do not overwrite it while
-                # waiting for trump rank readiness.
-                pending_init = Event(
-                    ts=time.time(),
-                    frame_id=frame_id,
-                    event_id=0,
-                    frame_event_idx=0,
-                    type="init_hand",
-                    player="self",
-                    cards=hand_cards,
-                    signature=hand_sig,
-                    confidence=mean_confidence(hand_results),
-                    trump_rank=trump_rank or "",
-                    hand_snapshot_frame_id=frame_id,
-                )
-                pending_init_frame = frame.copy()
-                pending_init_hand_base_results = list(hand_base_results)
+            if hand_latch.update("self", hand_sig):
+                should_replace_snapshot = pending_init is None
+                if pending_init is not None:
+                    prev_count = len(pending_init.cards)
+                    curr_count = len(hand_cards)
+                    # While waiting for full hand, prefer a newer stable snapshot
+                    # that captures more cards (e.g. user adjusts hand overlap).
+                    should_replace_snapshot = curr_count > prev_count
+                if should_replace_snapshot:
+                    pending_init = Event(
+                        ts=time.time(),
+                        frame_id=frame_id,
+                        event_id=0,
+                        frame_event_idx=0,
+                        type="init_hand",
+                        player="self",
+                        cards=hand_cards,
+                        signature=hand_sig,
+                        confidence=mean_confidence(hand_results),
+                        trump_rank=trump_rank or "",
+                        hand_snapshot_frame_id=frame_id,
+                    )
+                    pending_init_frame = frame.copy()
+                    pending_init_hand_base_results = list(hand_base_results)
+                    append_line(
+                        detail_log_path,
+                        json.dumps(
+                            {
+                                "type": "init_hand_snapshot_selected",
+                                "frame_id": frame_id,
+                                "count": len(hand_cards),
+                                "target_count": init_hand_target_count,
+                                "signature": hand_sig,
+                                "reason": "stable_snapshot",
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
 
         if not init_hand_done and pending_init is not None:
             # Wait until UI settles and trump rank is reliable enough to attach.
             # If trump is user-overridden, it's ready from start.
             trump_ready = bool(args.trump_rank) or bool(trump_rank)
             frame_ready = frame_id >= max(0, args.init_hand_min_frame)
+            hand_count_ready = len(pending_init.cards) >= init_hand_target_count
+            if not hand_count_ready:
+                waited_frames = frame_id - (pending_init.hand_snapshot_frame_id or frame_id)
+                should_log_wait = (
+                    len(pending_init.cards) != last_init_incomplete_count
+                    or frame_id - last_init_incomplete_log_frame >= init_incomplete_log_every_frames
+                )
+                if should_log_wait:
+                    msg = (
+                        f"init_hand delayed: current self hand count={len(pending_init.cards)} "
+                        f"< target={init_hand_target_count}. Please adjust hand layout and keep it stable."
+                    )
+                    append_line(
+                        detail_log_path,
+                        json.dumps(
+                            {
+                                "type": "init_hand_wait_incomplete",
+                                "frame_id": frame_id,
+                                "hand_snapshot_frame_id": pending_init.hand_snapshot_frame_id,
+                                "waited_frames": waited_frames,
+                                "count": len(pending_init.cards),
+                                "target_count": init_hand_target_count,
+                                "signature": pending_init.signature,
+                                "message": msg,
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
+                    print(msg, flush=True)
+                    last_init_incomplete_log_frame = frame_id
+                    last_init_incomplete_count = len(pending_init.cards)
+                frame_id += 1
+                if not offline_mode:
+                    time.sleep(max(0.0, 1.0 / max(0.1, args.fps)))
+                continue
             wait_timeout = False
             if args.init_hand_max_wait_frames >= 0 and pending_init.hand_snapshot_frame_id is not None:
                 timeout_frame = pending_init.hand_snapshot_frame_id + args.init_hand_max_wait_frames

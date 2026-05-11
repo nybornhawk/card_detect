@@ -135,6 +135,11 @@ class BridgeState:
             cards = raw.get("cards") or []
             if not isinstance(cards, list):
                 cards = []
+            if len(cards) != 27:
+                self.note_warning(
+                    f"收到 init_hand 但手牌数={len(cards)}（期望27），已忽略本次自动开始。"
+                )
+                return
             hand_quick = cards_to_quick_text(cards)
             self._append_event(
                 {
