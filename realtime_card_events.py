@@ -276,15 +276,32 @@ def repair_singleton_row_split(by_seat: Dict[str, List[DetectResult]], width: in
 
     rows: List[List[Tuple[str, DetectResult]]] = []
     row_anchor_y: List[int] = []
+    row_y_bounds: List[Tuple[int, int]] = []
     for seat, item in all_items:
-        y0 = item.bbox[1]
-        if not rows or y0 - row_anchor_y[-1] > row_band:
+        y0, y1 = item.bbox[1], item.bbox[3]
+        if not rows:
             rows.append([(seat, item)])
             row_anchor_y.append(y0)
+            row_y_bounds.append((y0, y1))
             continue
+
+        last_y0, last_y1 = row_y_bounds[-1]
+        overlap = min(y1, last_y1) - max(y0, last_y0)
+        curr_h = max(1, y1 - y0)
+        row_h = max(1, last_y1 - last_y0)
+        min_overlap = max(4, int(round(min(curr_h, row_h) * 0.22)))
+        same_row = (y0 - row_anchor_y[-1] <= row_band) and (overlap >= min_overlap)
+
+        if not same_row:
+            rows.append([(seat, item)])
+            row_anchor_y.append(y0)
+            row_y_bounds.append((y0, y1))
+            continue
+
         rows[-1].append((seat, item))
         if y0 < row_anchor_y[-1]:
             row_anchor_y[-1] = y0
+        row_y_bounds[-1] = (min(last_y0, y0), max(last_y1, y1))
 
     for row in rows:
         if len(row) < 4:
