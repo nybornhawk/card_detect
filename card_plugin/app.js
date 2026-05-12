@@ -1819,9 +1819,15 @@ function renderBoard(gs) {
     const outClass = outRemain === 0 ? "outside-zero" : "outside-nonzero";
     const myClass = myRemain === 0 ? "self-zero" : "";
     const becameZero = Number(prevOutside[key] || 0) > 0 && outRemain === 0;
+    const rankLabel = getKeyLabel(key, state.mainRank);
 
     tr.innerHTML = `
-      <td>${getKeyLabel(key, state.mainRank)}</td>
+      <td class="rank-cell">
+        <div class="rank-cell-wrap">
+          <span class="rank-label">${rankLabel}</span>
+          <span class="rank-outside-count">(${outRemain})</span>
+        </div>
+      </td>
       <td class="${outClass}">${renderOutsideCell(key, outRemain)}</td>
       <td class="${myClass}">${myRemain}</td>
       <td>${formatPlayerRangeCell(est.up)}</td>
@@ -1858,7 +1864,6 @@ function renderOutsideCell(rankKey, count) {
   }
   return `
     <div class="outside-cell-wrap">
-      <span class="outside-count">${n}</span>
       <span class="outside-card-stack">${cards.join("")}${extra > 0 ? `<span class="outside-more">+${extra}</span>` : ""}</span>
     </div>
   `;

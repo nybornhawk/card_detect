@@ -517,7 +517,7 @@ table {
 th,
 td {
   border-bottom: 1px solid #ead7c3;
-  padding: 8px;
+  padding: 2px 8px;
   font-size: 13px;
   text-align: center;
 }
@@ -533,6 +533,24 @@ td {
 
 #boardTable td:first-child {
   font-weight: 700;
+}
+
+.rank-cell-wrap {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  line-height: 1.05;
+  gap: 2px;
+}
+
+.rank-label {
+  color: #2a2a2a;
+}
+
+.rank-outside-count {
+  font-size: 11px;
+  font-weight: 600;
+  color: #5d5d5d;
 }
 
 #boardTable tr.row-zero-hidden td {
@@ -582,9 +600,9 @@ td {
 
 #boardTable th:nth-child(2),
 #boardTable td:nth-child(2) {
-  width: 150px;
-  min-width: 150px;
-  max-width: 150px;
+  width: 100px;
+  min-width: 100px;
+  max-width: 100px;
 }
 
 #boardTable th:nth-child(2) {
@@ -638,13 +656,6 @@ td.left {
 .outside-cell-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-}
-
-.outside-count {
-  min-width: 20px;
-  font-weight: 700;
-  color: #5f3a28;
 }
 
 .outside-card-stack {
