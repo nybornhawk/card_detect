@@ -2042,13 +2042,14 @@ function renderPlayers(gs) {
       const left = Math.max(0, gs.playerCardsLeft[p] || 0);
       const info = gs.finishInfo[p];
       const rank = Number(info?.rank || 0);
+      const leftLevelClass = left <= 7 ? " danger" : (left <= 10 ? " warn" : "");
       const badgeHtml = rank >= 1 && rank <= 4
         ? `<img class="player-rank-badge" src="./${rank}.png" alt="第${rank}名" />`
         : "";
       return `
         <div class="player-slot${info?.label ? " finished" : ""}">
           ${badgeHtml}
-          <div class="player-main">${PLAYER_NAMES[p]} (${left}张)</div>
+          <div class="player-main">${PLAYER_NAMES[p]} (<span class="player-left-num${leftLevelClass}">${left}</span>张)</div>
         </div>
       `;
     })

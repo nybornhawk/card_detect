@@ -857,6 +857,20 @@ td.left {
   color: #5b3521;
 }
 
+.player-left-num.warn {
+  color: #fff;
+  background: #e67e22;
+  border-radius: 4px;
+  padding: 0 4px;
+}
+
+.player-left-num.danger {
+  color: #fff;
+  background: #d8342b;
+  border-radius: 4px;
+  padding: 0 4px;
+}
+
 .player-name {
   font-weight: 100;
   color: #5b3521;
