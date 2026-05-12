@@ -1822,7 +1822,7 @@ function renderBoard(gs) {
 
     tr.innerHTML = `
       <td>${getKeyLabel(key, state.mainRank)}</td>
-      <td class="${outClass}">${outRemain}</td>
+      <td class="${outClass}">${renderOutsideCell(key, outRemain)}</td>
       <td class="${myClass}">${myRemain}</td>
       <td>${formatPlayerRangeCell(est.up)}</td>
       <td>${formatPlayerRangeCell(est.partner)}</td>
@@ -1846,6 +1846,65 @@ function renderBoard(gs) {
   }
 
   state.lastOutsideByKey = nextOutside;
+}
+
+function renderOutsideCell(rankKey, count) {
+  const n = Math.max(0, Number(count || 0));
+  const shown = Math.min(6, n);
+  const extra = Math.max(0, n - shown);
+  const cards = [];
+  for (let i = 0; i < shown; i += 1) {
+    cards.push(renderMiniCard(rankKey, i, n));
+  }
+  return `
+    <div class="outside-cell-wrap">
+      <span class="outside-count">${n}</span>
+      <span class="outside-card-stack">${cards.join("")}${extra > 0 ? `<span class="outside-more">+${extra}</span>` : ""}</span>
+    </div>
+  `;
+}
+
+function renderMiniCard(rankKey, idx, count) {
+  if (rankKey === "BJ" || rankKey === "SJ") {
+    const jokerCls = rankKey === "BJ" ? "joker-black" : "joker-red";
+    const cornerText = rankKey === "BJ" ? "B" : "R";
+    return `
+      <span class="mini-card joker ${jokerCls}" title="${getKeyLabel(rankKey, state.mainRank)}">
+        <span class="mini-corner tl">
+          <span class="mini-corner-rank">${cornerText}</span>
+        </span>
+      </span>
+    `;
+  }
+
+  const rankText = rankKey === "H_MAIN" ? state.mainRank : rankKey;
+  const suit = pickSuitForOutside(rankKey, idx, count);
+  const suitCls = suit === "♥" || suit === "♦" ? "suit-red" : "suit-black";
+  const rankCls = rankText === "10" ? "rank-10" : "";
+  return `
+    <span class="mini-card ${suitCls} ${rankCls}" title="${getKeyLabel(rankKey, state.mainRank)}">
+      <span class="mini-corner tl">
+        <span class="mini-corner-rank">${rankText}</span>
+        <span class="mini-corner-suit">${suit}</span>
+      </span>
+    </span>
+  `;
+}
+
+function pickSuitForOutside(rankKey, idx, count) {
+  if (rankKey === "H_MAIN") return "♥";
+  const suits = ["♠", "♥", "♦", "♣"];
+  const seed = hashOutsideSeed(`${rankKey}:${idx}:${count}`);
+  return suits[seed % suits.length];
+}
+
+function hashOutsideSeed(text) {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0);
 }
 
 function getBoardRowKeys(mainRank) {
