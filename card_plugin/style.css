@@ -587,6 +587,15 @@ td {
   max-width: 150px;
 }
 
+#boardTable th:nth-child(2) {
+  text-align: center;
+}
+
+#boardTable td:nth-child(2) {
+  text-align: left;
+  padding-left: 8px;
+}
+
 th {
   background: #fff2df;
   color: #633d28;
@@ -697,6 +706,19 @@ td.left {
 
 .mini-card.suit-black {
   color: #1e2a38;
+}
+
+.mini-card.suit-main {
+  color: #b4232d;
+}
+
+.mini-card.suit-main .mini-corner-suit {
+  color: yellow;
+  text-shadow:
+    -0.35px 0 #b4232d,
+    0.35px 0 #b4232d,
+    0 -0.35px #b4232d,
+    0 0.35px #b4232d;
 }
 
 .mini-card.joker {

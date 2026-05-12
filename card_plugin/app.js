@@ -1850,7 +1850,7 @@ function renderBoard(gs) {
 
 function renderOutsideCell(rankKey, count) {
   const n = Math.max(0, Number(count || 0));
-  const shown = Math.min(6, n);
+  const shown = Math.min(8, n);
   const extra = Math.max(0, n - shown);
   const cards = [];
   for (let i = 0; i < shown; i += 1) {
@@ -1866,8 +1866,8 @@ function renderOutsideCell(rankKey, count) {
 
 function renderMiniCard(rankKey, idx, count) {
   if (rankKey === "BJ" || rankKey === "SJ") {
-    const jokerCls = rankKey === "BJ" ? "joker-black" : "joker-red";
-    const cornerText = rankKey === "BJ" ? "B" : "R";
+    const jokerCls = rankKey === "BJ" ? "joker-red" : "joker-black";
+    const cornerText = rankKey === "BJ" ? "R" : "B";
     return `
       <span class="mini-card joker ${jokerCls}" title="${getKeyLabel(rankKey, state.mainRank)}">
         <span class="mini-corner tl">
@@ -1879,7 +1879,9 @@ function renderMiniCard(rankKey, idx, count) {
 
   const rankText = rankKey === "H_MAIN" ? state.mainRank : rankKey;
   const suit = pickSuitForOutside(rankKey, idx, count);
-  const suitCls = suit === "♥" || suit === "♦" ? "suit-red" : "suit-black";
+  const suitCls = rankKey === "H_MAIN"
+    ? "suit-main"
+    : (suit === "♥" || suit === "♦" ? "suit-red" : "suit-black");
   const rankCls = rankText === "10" ? "rank-10" : "";
   return `
     <span class="mini-card ${suitCls} ${rankCls}" title="${getKeyLabel(rankKey, state.mainRank)}">
