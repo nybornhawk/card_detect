@@ -720,3 +720,74 @@ right   2
 
 ???
 ?????? seat ??????????????? rank ???????????????????? play ?????
+
+---
+
+## 10. frame_000115：top BLACK_JOKER 因炸弹残留红光触发 `clear`（重复事件根因）
+
+### 现象
+
+- 期望：`frame_112` 到 `frame_117` 属于同一次 top 出小王事件，中间不应出现 `top clear`。
+- 实际：旧逻辑在 `frame_115` 触发了 `top clear`，导致 `frame_117` 又发一次 `top BLACK_JOKER`，被事件层当作新事件。
+
+关键日志片段（旧行为）：
+
+```text
+frame_112: top play BLACK_JOKER
+frame_115: top clear
+frame_117: top play BLACK_JOKER
+```
+
+### 图像证据
+
+1) 112/115/116 对比（原图 + text mask）
+
+![top joker 115 raw mask compare](assets/issue_top_joker_115_raw_mask_compare.png)
+
+2) `frame_115` 连通域叠加图。红框是异常大连通域（旧问题 `id50`），绿框是期望的 joker 区域。
+
+![top joker 115 components](assets/issue_top_joker_115_components_overlay.png)
+
+3) 异常大连通域列投影。旧逻辑只得到一个超宽段，无法按窄 joker 片段规则切分。
+
+![top joker 115 col projection](assets/issue_top_joker_115_col_projection.png)
+
+4) 即使在大连通域内，最佳窄切片仍落在真实 joker 位置（说明“信息在图里”）。
+
+![top joker 115 best slice](assets/issue_top_joker_115_best_slice_overlay.png)
+
+5) `frame_115` 的红色命中区域（受 `frame_114` 炸弹动画残留光照影响）。
+
+![top joker 115 red mask](assets/issue_top_joker_115_red_mask.png)
+
+### 根因
+
+- `frame_115` 在 top joker 区域出现短时“泛红白底”。
+- 旧 `build_text_mask_near_cards()` 的红色阈值较宽，导致该区域被大面积误判为前景，形成异常连通域。
+- 即使后续能切回 joker 候选，仍可能在“上下文白底”或 negative-template 阶段被误拒。
+- 本质是检测链路的视觉鲁棒性问题，不是事件层稳定器本身的问题。
+
+### 修复
+
+1. 收紧 text mask 的 `red` 条件，降低炸弹残留红光导致的误连通。
+2. 增加 `white_with_boom_red_light_fraction()`：把“受爆炸红光影响的泛红白底”作为补充白底。
+3. 新增 `white_context_fraction()`：按“普通白底 OR 泛红白底”判定，通过任一即算白底达标。
+4. 在 top-center joker 的 negative-template 过滤处增加窄条件兜底，避免真实 joker 被误杀。
+
+### 验证结果
+
+回放 `replay/raw`（前 130 帧）后，关键区间变为：
+
+```text
+frame_112: top play BLACK_JOKER
+frame_115: left play 4 4 4 4
+frame_117: (无重复 top BLACK_JOKER)
+```
+
+即：`frame_115` 不再触发 `top clear`，`112~117` 保持同一事件连续性。
+
+回归日志：
+
+- `replay/debug/detail_log_regression_boomwhite_or.txt`
+- `replay/debug/events_regression_boomwhite_or.jsonl`
+
