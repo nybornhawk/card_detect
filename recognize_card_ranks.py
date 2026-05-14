@@ -734,7 +734,9 @@ def build_text_mask_near_cards(img: np.ndarray) -> np.ndarray:
     mx = np.maximum.reduce([r, g, b])
     mn = np.minimum.reduce([r, g, b])
     black = (mx < 170) & ((mx - mn) < 65)
-    red = (r > 85) & ((r - g) > 8) & ((r - b) > 8)
+    # Keep red text/suit strokes, but suppress transient warm-color overlays
+    # that can flood-fill top-center card lanes in prompt animation frames.
+    red = (r > 110) & ((r - g) > 16) & ((r - b) > 14) & (mx < 245)
 
     text = (black | red) & card_zone
     text = ndi.binary_opening(text, structure=np.ones((2, 2)))
@@ -771,6 +773,42 @@ def white_card_fraction(crop_rgb: np.ndarray) -> float:
     return float(white.mean()) if white.size else 0.0
 
 
+def white_with_boom_red_light_fraction(crop_rgb: np.ndarray) -> float:
+    """Boom-red-light (warm-tinted white) fraction only."""
+    if crop_rgb.size == 0:
+        return 0.0
+    r = crop_rgb[:, :, 0]
+    g = crop_rgb[:, :, 1]
+    b = crop_rgb[:, :, 2]
+
+    mx = np.maximum.reduce([r, g, b])
+    mn = np.minimum.reduce([r, g, b])
+
+    # Explosion animation can leave a warm red tint on card whites for 1-2 frames.
+    # Treat these bright low-saturation warm pixels as white context as well.
+    boom_red_light = (
+        (mx > 175)
+        & (mn > 145)
+        & ((mx - mn) < 60)
+        & (r > 120)
+        & (g > 130)
+        & (b > 135)
+        & ((r - g) > 10)
+        & ((r - g) < 50)
+        & ((r - b) > -4)
+        & ((r - b) < 35)
+    )
+    return float(boom_red_light.mean()) if boom_red_light.size else 0.0
+
+
+def white_context_fraction(crop_rgb: np.ndarray) -> float:
+    """Context white score: normal white OR boom-red-light white (fallback)."""
+    return max(
+        white_card_fraction(crop_rgb),
+        white_with_boom_red_light_fraction(crop_rgb),
+    )
+
+
 def suppress_right_jiabei_button(mask: np.ndarray, img: np.ndarray) -> np.ndarray:
     """
     Remove right-side "jiabei" action button pixels from table text mask.
@@ -796,7 +834,9 @@ def suppress_right_jiabei_button(mask: np.ndarray, img: np.ndarray) -> np.ndarra
         & ((r - b) > 45)
     )
     lane = np.zeros_like(orange, dtype=bool)
-    x0_lane = int(w * 0.84)
+    # Keep jiabei suppression tighter on the far-right UI lane so it does not
+    # clip nearby right-seat card text when animations shift.
+    x0_lane = int(w * 0.88)
     y0_lane = int(h * 0.20)
     y1_lane = int(h * 0.50)
     lane[y0_lane:y1_lane, x0_lane:w] = True
@@ -864,7 +904,6 @@ def suppress_action_prompt_buttons(
         if return_removed:
             return result, ensure_uint8_binary(np.zeros_like(out, dtype=bool))
         return result
-
     # Tighter color gating so button glow/animation does not bridge all three
     # buttons into one giant connected component.
     drb = b.astype(np.int16) - r.astype(np.int16)
@@ -889,24 +928,94 @@ def suppress_action_prompt_buttons(
             return False
         if float(sub.mean()) < min_frac:
             return False
-        ys, xs = np.where(sub)
-        if xs.size == 0:
+        sub_bin = sub.astype(bool)
+        labels_sub, n_sub = ndi.label(sub_bin)
+        if n_sub <= 0:
             return False
-        bx0 = sx0 + int(xs.min())
-        bx1 = sx0 + int(xs.max()) + 1
-        by0 = y0 + int(ys.min())
-        by1 = y0 + int(ys.max()) + 1
+        objs_sub = ndi.find_objects(labels_sub)
+        best = None
+        best_area = 0
+        for i in range(1, n_sub + 1):
+            sl = objs_sub[i - 1]
+            if sl is None:
+                continue
+            yy0, yy1 = sl[0].start, sl[0].stop
+            xx0, xx1 = sl[1].start, sl[1].stop
+            bw0 = xx1 - xx0
+            bh0 = yy1 - yy0
+            if bw0 <= 0 or bh0 <= 0:
+                continue
+            area0 = int((labels_sub[sl] == i).sum())
+            if area0 < max(60, int(round(min_w * min_h * 0.12))):
+                continue
+            if area0 > best_area:
+                best_area = area0
+                best = (xx0, yy0, xx1, yy1)
+        if best is None:
+            return False
+        bx0 = sx0 + int(best[0])
+        bx1 = sx0 + int(best[2])
+        by0 = y0 + int(best[1])
+        by1 = y0 + int(best[3])
         bw = bx1 - bx0
         bh = by1 - by0
         if bw < min_w or bh < min_h:
             return False
         if bw < int(round(min_aspect * bh)):
             return False
-        rx0 = max(0, bx0 - pad_x)
-        rx1 = min(w, bx1 + pad_x)
-        ry0 = max(0, by0 - pad_y)
-        ry1 = min(h, by1 + pad_y)
-        out[ry0:ry1, rx0:rx1] = False
+        # Derive a button-centered carve window, but clamp strictly inside this
+        # slot and the prompt band to avoid impacting non-button regions.
+        cx_btn = (bx0 + bx1 - 1) / 2.0
+        cy_btn = (by0 + by1 - 1) / 2.0
+        slot_w = max(1, sx1 - sx0)
+        slot_h = max(1, y1 - y0)
+        # Keep carve window tightly attached to detected button body.
+        target_w = min(
+            int(round(slot_w * 0.80)),
+            max(min_w, int(round(bw * 1.18))),
+        )
+        target_h = min(
+            int(round(slot_h * 0.60)),
+            max(min_h, int(round(bh * 1.08))),
+        )
+        half_w = target_w / 2.0
+        half_h = target_h / 2.0
+        rx0 = int(round(cx_btn - half_w))
+        rx1 = int(round(cx_btn + half_w))
+        ry0 = int(round(cy_btn - half_h))
+        ry1 = int(round(cy_btn + half_h))
+        rx0 = max(sx0, rx0)
+        rx1 = min(sx1, rx1)
+        ry0 = max(y0, ry0)
+        ry1 = min(y1, ry1)
+        # Final small inset to avoid bleeding outside rounded button edges.
+        inset_x = max(0, int(round((rx1 - rx0) * 0.01)))
+        inset_y = max(0, int(round((ry1 - ry0) * 0.03)))
+        rx0 = min(rx1, rx0 + inset_x)
+        rx1 = max(rx0, rx1 - inset_x)
+        ry0 = min(ry1, ry0 + inset_y)
+        ry1 = max(ry0, ry1 - inset_y)
+        sub_h = ry1 - ry0
+        sub_w = rx1 - rx0
+        if sub_h <= 0 or sub_w <= 0:
+            return False
+        yy, xx = np.ogrid[:sub_h, :sub_w]
+        # Rounded-rectangle carve mask: keep suppression shape aligned with UI buttons.
+        rr = max(7, int(round(min(sub_w, sub_h) * 0.48)))
+        inner_rect = (
+            ((xx >= rr) & (xx < (sub_w - rr)))
+            | ((yy >= rr) & (yy < (sub_h - rr)))
+        )
+        c1x, c1y = rr, rr
+        c2x, c2y = sub_w - rr - 1, rr
+        c3x, c3y = rr, sub_h - rr - 1
+        c4x, c4y = sub_w - rr - 1, sub_h - rr - 1
+        corner_tl = ((xx - c1x) ** 2 + (yy - c1y) ** 2) <= rr * rr
+        corner_tr = ((xx - c2x) ** 2 + (yy - c2y) ** 2) <= rr * rr
+        corner_bl = ((xx - c3x) ** 2 + (yy - c3y) ** 2) <= rr * rr
+        corner_br = ((xx - c4x) ** 2 + (yy - c4y) ** 2) <= rr * rr
+        carve_region = inner_rect | corner_tl | corner_tr | corner_bl | corner_br
+        out[ry0:ry1, rx0:rx1] &= ~carve_region
         return True
 
     removed_blue = 0
@@ -927,36 +1036,9 @@ def suppress_action_prompt_buttons(
     removed_any = (removed_blue + removed_yellow) > 0
 
     if not removed_any:
-        # Fallback for uncommon layouts: still try component filtering, but with
-        # tighter color masks.
-        roi = np.zeros_like(out, dtype=bool)
-        x0 = int(w * 0.22)
-        x1 = int(w * 0.80)
-        roi[y0:y1, x0:x1] = True
-        btn = (blue | yellow) & roi
-        labels, n = ndi.label(btn)
-        if n > 0:
-            objects = ndi.find_objects(labels)
-            for i in range(1, n + 1):
-                sl = objects[i - 1]
-                if sl is None:
-                    continue
-                yy0, yy1 = sl[0].start, sl[0].stop
-                xx0, xx1 = sl[1].start, sl[1].stop
-                bw = xx1 - xx0
-                bh = yy1 - yy0
-                area = int((labels[sl] == i).sum())
-                if bw < max(18, scaled(20, w)) or bw > max(180, scaled(220, w)):
-                    continue
-                if bh < max(16, scaled(18, w)) or bh > max(95, scaled(110, w)):
-                    continue
-                if area < max(180, scaled(250, w)):
-                    continue
-                rx0 = max(0, xx0 - pad_x)
-                rx1 = min(w, xx1 + pad_x)
-                ry0 = max(0, yy0 - pad_y)
-                ry1 = min(h, yy1 + pad_y)
-                out[ry0:ry1, rx0:rx1] = False
+        # Keep strict boundary safety: if slot-based detection fails, prefer no-op
+        # over broad fallback that could erase non-button regions.
+        pass
 
     result = ensure_uint8_binary(out)
     if return_removed:
@@ -1049,7 +1131,7 @@ def table_context_ok(
     h, w = img.shape[:2]
     ctx_x1 = min(w, x1 + scaled(28, w))
     ctx_y1 = min(h, y1 + scaled(40, w))
-    ctx_white_full = white_card_fraction(img[y0:ctx_y1, x0:ctx_x1])
+    ctx_white_full = white_context_fraction(img[y0:ctx_y1, x0:ctx_x1])
     if ctx_white_full >= strict_min_white:
         return True
 
@@ -1061,7 +1143,7 @@ def table_context_ok(
 
     # Side-seat lower rows are commonly affected by "play" button overlap below rank text.
     # Re-evaluate without bottom extension (only rank-height rows + right context).
-    ctx_white_top = white_card_fraction(img[y0:y1, x0:ctx_x1])
+    ctx_white_top = white_context_fraction(img[y0:y1, x0:ctx_x1])
     if prompt_removed_mask is not None and score >= 0.74 and ctx_white_top >= 0.50:
         prompt_overlap = int(prompt_removed_mask[y0:ctx_y1, x0:ctx_x1].sum())
         if prompt_overlap >= max(24, scaled(24, w)):
@@ -1257,7 +1339,7 @@ def detect_table_ranks(
 
         ctx_x1 = min(w, xx1 + scaled(26, w))
         ctx_y1 = min(h, yy1 + scaled(38, w))
-        ctx_white = white_card_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
+        ctx_white = white_context_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
         if ctx_white < 0.30:
             continue
 
@@ -1350,7 +1432,7 @@ def detect_table_ranks(
 
             ctx_x1 = min(w, xx1 + scaled(26, w))
             ctx_y1 = min(h, yy1 + scaled(38, w))
-            ctx_white = white_card_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
+            ctx_white = white_context_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
             if ctx_white < 0.22:
                 continue
 
@@ -1435,7 +1517,7 @@ def detect_table_ranks(
 
             ctx_x1 = min(w, xx1 + scaled(26, w))
             ctx_y1 = min(h, yy1 + scaled(38, w))
-            ctx_white = white_card_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
+            ctx_white = white_context_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
             if ctx_white < 0.28:
                 continue
 
@@ -1619,7 +1701,7 @@ def detect_table_ranks(
                 if joker_score >= 0.52:
                     ctx_x1 = min(w, xx1 + scaled(26, w))
                     ctx_y1 = min(h, yy1 + scaled(38, w))
-                    ctx_white = white_card_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
+                    ctx_white = white_context_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
                     if ctx_white >= 0.30:
                         rank = refine_joker_rank(crop_full)
                         out.append(DetectResult(rank=rank, score=joker_score, bbox=(xx0, yy0, xx1, yy1)))
@@ -1630,7 +1712,11 @@ def detect_table_ranks(
             if pred is None:
                 continue
             rank, score = pred
-            if rank in {"JOKER", "BLACK_JOKER", "RED_JOKER"} or score < min_score:
+            # NOTE: Temporarily disable the strict joker-filter in this branch.
+            # Original intent was to avoid UI/noise being misread as joker.
+            # if rank in {"JOKER", "BLACK_JOKER", "RED_JOKER"} or score < min_score:
+            #     continue
+            if score < min_score:
                 continue
             if not table_context_ok(
                 img,
@@ -1655,7 +1741,7 @@ def detect_table_ranks(
             # Keep tall vertical JOKER rank text on table cards.
             ctx_x1 = min(w, xx1 + scaled(26, w))
             ctx_y1 = min(h, yy1 + scaled(38, w))
-            ctx_white = white_card_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
+            ctx_white = white_context_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
             if ctx_white < 0.30:
                 continue
 
@@ -1703,7 +1789,7 @@ def detect_table_ranks(
                 continue
 
             ctx_x1 = min(w, xx1 + scaled(26, w))
-            ctx_top = white_card_fraction(img[yy0:yy1, xx0:ctx_x1])
+            ctx_top = white_context_fraction(img[yy0:yy1, xx0:ctx_x1])
             if ctx_top < 0.50:
                 continue
             if joker_template_score(img[yy0:yy1, xx0:xx1], templates) < 0.52:
@@ -1837,6 +1923,22 @@ def detect_table_ranks(
             x0, y0, x1, y1 = item.bbox
             score = negative_template_score(img[y0:y1, x0:x1], negatives)
             if score >= negative_min_score:
+                # Explosion frames can tint top-center joker cards with warm red light.
+                # In this narrow case, negative templates may over-match and wrongly
+                # suppress a real joker. Allow a context-aware bypass.
+                is_joker = item.rank in {"JOKER", "BLACK_JOKER", "RED_JOKER"}
+                cx = (x0 + x1) / 2.0
+                is_top_center = (
+                    y0 <= int(h * 0.40)
+                    and int(w * 0.34) <= cx <= int(w * 0.66)
+                )
+                if is_joker and is_top_center:
+                    ctx_x1 = min(w, x1 + scaled(26, w))
+                    ctx_y1 = min(h, y1 + scaled(38, w))
+                    ctx_white_ctx = white_context_fraction(img[y0:ctx_y1, x0:ctx_x1])
+                    joker_score = joker_template_score(img[y0:y1, x0:x1], templates)
+                    if ctx_white_ctx >= 0.42 and joker_score >= 0.70:
+                        filtered.append(item)
                 continue
             filtered.append(item)
         final = filtered
