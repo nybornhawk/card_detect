@@ -1193,11 +1193,65 @@ def mark_wildcards(
     h, w = img.shape[:2]
     out: List[DetectResult] = []
     trump_rank_norm = normalize_rank_text(trump_rank) if trump_rank else None
+
+    # For table mode, exclude central action buttons (不出/提示/出牌) from wildcard probing.
+    # We intentionally derive carve geometry on an all-ones mask so removed pixels represent
+    # the whole button carve region, not only text-mask pixels.
+    prompt_carve_mask: np.ndarray | None = None
+    if mode == "table":
+        full_mask = np.ones((h, w), dtype=np.uint8)
+        _, prompt_carve_mask = suppress_action_prompt_buttons(full_mask, img, return_removed=True)
+        prompt_carve_mask = prompt_carve_mask.astype(bool)
+
+    def yellow_heart_score_excluding(crop_rgb: np.ndarray, ignore_mask: np.ndarray | None) -> Tuple[int, float]:
+        if crop_rgb.size == 0:
+            return 0, 0.0
+        rr = crop_rgb[:, :, 0]
+        gg = crop_rgb[:, :, 1]
+        bb = crop_rgb[:, :, 2]
+        yellow = (
+            (rr > 180)
+            & (gg > 120)
+            & (bb < 140)
+            & ((rr - gg) < 120)
+            & ((rr - gg) > -10)
+        )
+        if ignore_mask is not None:
+            valid = ~ignore_mask
+            valid_count = int(valid.sum())
+            if valid_count <= 0:
+                return 0, 0.0
+            yellow &= valid
+            count = int(yellow.sum())
+            frac = float(count / valid_count)
+            return count, frac
+        count = int(yellow.sum())
+        frac = float(yellow.mean()) if yellow.size else 0.0
+        return count, frac
+
+    def white_card_fraction_excluding(crop_rgb: np.ndarray, ignore_mask: np.ndarray | None) -> float:
+        if crop_rgb.size == 0:
+            return 0.0
+        rr = crop_rgb[:, :, 0]
+        gg = crop_rgb[:, :, 1]
+        bb = crop_rgb[:, :, 2]
+        white = (rr > 205) & (gg > 205) & (bb > 205)
+        if ignore_mask is not None:
+            valid = ~ignore_mask
+            valid_count = int(valid.sum())
+            if valid_count <= 0:
+                return 0.0
+            return float((white & valid).sum() / valid_count)
+        return float(white.mean()) if white.size else 0.0
+
     for item in results:
         wx0, wy0, wx1, wy1 = wildcard_probe_window(item.bbox, w, h, mode)
         crop = img[wy0:wy1, wx0:wx1]
-        count, frac = yellow_heart_score(crop)
-        white_frac = white_card_fraction(crop)
+        ignore = None
+        if mode == "table" and prompt_carve_mask is not None:
+            ignore = prompt_carve_mask[wy0:wy1, wx0:wx1]
+        count, frac = yellow_heart_score_excluding(crop, ignore)
+        white_frac = white_card_fraction_excluding(crop, ignore)
         item_rank = normalize_rank_text(item.rank)
         is_trump_rank = trump_rank_norm is not None and item_rank == trump_rank_norm
         if mode == "hand":
@@ -1245,8 +1299,9 @@ def detect_table_ranks(
 
     y_min = int(h * 0.22)
     y_max = int(h * 0.46)
-    x_min = int(w * 0.08)
-    x_max = int(w * 0.92)
+    # Narrow table candidate ROI horizontally to reduce side UI interference.
+    x_min = int(w * 0.11)
+    x_max = int(w * 0.89)
     top_center_joker_y_max = int(h * 0.36)
     top_center_joker_x_min = int(w * 0.36)
     top_center_joker_x_max = int(w * 0.64)

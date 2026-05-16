@@ -513,7 +513,7 @@ button.ghost {
 table {
   width: 100%;
   border-collapse: collapse;
-  min-width: 820px;
+  min-width: 700px;
 }
 
 th,

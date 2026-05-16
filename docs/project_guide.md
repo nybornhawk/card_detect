@@ -1664,3 +1664,99 @@ python recognize_card_ranks.py --image replay/raw/frame_000005.png
 python .\wenbo_analyze_hand_column_rank_confusion.py --frame 5 --x0 787  --rank_compare_with 7,9 --out later_to_analyse/frame_000005_7v8
 ```
 
+## 单帧调试包（1~10图，全流程可视化）
+
+为了把「白牌区域 -> 文本mask -> 连通域 -> shape gate -> 最终dets」完整串起来，项目新增了脚本：
+
+- `wenbo_generate_table_debug_pack.py`
+
+### 一键生成
+
+```powershell
+python wenbo_generate_table_debug_pack.py --image replay/raw/frame_000043.png --out later_to_analyse/frame_000043_table_debug_pack
+```
+
+运行后会在 `--out` 目录生成 1~10 图 + CSV + README。
+
+---
+
+### 1~10 图说明（对应脚本输出）
+
+1. `01_white_mask_with_table_roi.png`  
+   白像素阈值图（`r/g/b > 205`），并用蓝框标出 table ROI。
+
+2. `02_global_card_zone_dilation_union.png`  
+   所有白像素经过 `9x9` 膨胀后的并集（global `card_zone`）。
+
+3. `03_text_mask_near_cards_overlay.png`  
+   `m0 = (black | red) & card_zone` 的叠加图。
+
+4. `04_text_mask_near_cards_binary.png`  
+   `m0` 二值图（`True=白, False=黑`）。
+
+5. `05a/05b/05c/05d_*_binary.png`  
+   清理链路的二值图：  
+   `prompt_button_suppression -> removed_delta -> right_jiabei_suppression -> thin_bridge_suppression(m3)`。
+
+6. `06a/06b_*`  
+   `m3` 连通域可视化：彩色 label 图 + bbox/id 叠加图。
+
+7. `07a/07b_* + 07_shape_gate_component_reasons.csv + README_about_drop.txt`  
+   shape gate 原因可视化与明细：  
+   `PASS + DROP` 全量图、仅 DROP 图、逐 component 的筛掉原因（CSV）。
+
+8. `08_pos_neg_and_final_dets_overlay.png`  
+   用最终 `dets` 回标 ROI 组件：`pos=绿, neg=红, det=黄+rank`。
+
+9. `09_all_matched_components_vs_final_dets.png`  
+   仅显示「匹配到 det 的组件」+ 黄框 det。  
+   每个匹配组件单独颜色；组件 id 在图例里。
+
+10. `10_shape_pass_matched_components_vs_final_dets.png`  
+   仅显示「`shape_pass=True` 且匹配到 det」的严格子集 + 黄框 det。  
+   组件 id 画在框右侧，det 文字使用双口径：`sp#... all#...`。
+
+---
+
+### 图例示例（frame_000043）
+
+#### Shape gate 原因分色（第7步）
+![shape gate reasons all](../later_to_analyse/frame_000043_table_debug_pack/07a_shape_gate_reasons_overlay_all.png)
+
+#### POS/NEG + det 回标（第8步）
+![pos neg final dets](../later_to_analyse/frame_000043_table_debug_pack/08_pos_neg_and_final_dets_overlay.png)
+
+#### 仅匹配组件（第9步）
+![all matched vs dets](../later_to_analyse/frame_000043_table_debug_pack/09_all_matched_components_vs_final_dets.png)
+
+#### 严格 shape-pass+matched（第10步）
+![shape pass matched vs dets](../later_to_analyse/frame_000043_table_debug_pack/10_shape_pass_matched_components_vs_final_dets.png)
+
+---
+
+### `shape_pass` 与 `pos` 为什么会不一致
+
+这是最常见的困惑，口径如下：
+
+- `shape_pass`（CSV里的 `shape_pass=True/False`）  
+  只表示是否通过主线几何门限（`bw/bh/area`）。
+
+- `pos`（第8/9图里的 matched）  
+  表示是否与最终 det bbox 有中心落入或相交，不要求 `shape_pass=True`。
+
+因此会出现：
+
+- 某些 id 在 CSV 里是 `False`，但在第9图里仍是 matched；
+- 这通常来自救援分支（如 oversized/near-wide 切片、joker恢复），不是矛盾。
+
+第10图就是为了解这个歧义：
+
+- `sp#...`：仅 shape-pass 严格匹配到该 det 的组件 id；
+- `all#...`：所有匹配到该 det 的组件 id（含非 shape-pass）。
+
+如果看到 `sp#NA all#100/105/...`，含义是：
+
+- 这个 det 不是由 shape-pass 主线组件直接支撑；
+- 但它与若干 ROI 组件在几何上匹配（中心落入或相交）。
+
+
