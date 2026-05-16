@@ -414,6 +414,54 @@ def repair_singleton_rank_outlier(results: List[DetectResult]) -> List[DetectRes
     return patched
 
 
+def suppress_vertical_same_rank_duplicates(results: List[DetectResult]) -> List[DetectResult]:
+    """
+    Table plays should lie on one horizontal row per seat.
+    If two same-rank candidates appear on nearly the same vertical line, keep upper one.
+    """
+    if len(results) < 2:
+        return results
+
+    kept = list(results)
+    removed_ids: set[int] = set()
+
+    for i in range(len(kept)):
+        if i in removed_ids:
+            continue
+        a = kept[i]
+        ax0, ay0, ax1, ay1 = a.bbox
+        acx = (ax0 + ax1) / 2.0
+        aw = max(1, ax1 - ax0)
+
+        for j in range(i + 1, len(kept)):
+            if j in removed_ids:
+                continue
+            b = kept[j]
+            if a.rank != b.rank or a.is_wildcard != b.is_wildcard:
+                continue
+            bx0, by0, bx1, by1 = b.bbox
+            bcx = (bx0 + bx1) / 2.0
+            bw = max(1, bx1 - bx0)
+
+            # "same vertical line": x centers are very close.
+            x_close_thr = max(8, int(round(min(aw, bw) * 0.85)))
+            if abs(acx - bcx) > x_close_thr:
+                continue
+
+            # Need clear vertical separation to avoid touching same-row pairs.
+            if abs(ay0 - by0) < max(10, int(round(min(ay1 - ay0, by1 - by0) * 0.28))):
+                continue
+
+            # Remove lower one (bigger y0).
+            if ay0 <= by0:
+                removed_ids.add(j)
+            else:
+                removed_ids.add(i)
+                break
+
+    return [x for idx, x in enumerate(kept) if idx not in removed_ids]
+
+
 def build_pattern_targets(card_count: int) -> List[Tuple[str, Dict[str, int]]]:
     cached = PATTERN_TARGET_CACHE.get(card_count)
     if cached is not None:
@@ -1259,7 +1307,9 @@ def main() -> None:
             continue
         for seat in SEATS:
             seat_results = repair_singleton_rank_outlier(by_seat[seat])
+            seat_results = suppress_vertical_same_rank_duplicates(seat_results)
             seat_results = repair_low_confidence_by_pattern(seat_results)
+            seat_results = suppress_vertical_same_rank_duplicates(seat_results)
             seat_cards = cards_from_results_in_table_order(seat_results)
             seat_conf = mean_confidence(seat_results)
             seat_cards, seat_conf = stabilize_same_rank_count_dropout(
