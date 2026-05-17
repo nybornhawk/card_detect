@@ -791,3 +791,62 @@ frame_117: (无重复 top BLACK_JOKER)
 - `replay/debug/detail_log_regression_boomwhite_or.txt`
 - `replay/debug/events_regression_boomwhite_or.jsonl`
 
+---
+
+## 11. frame_000050：`right` 边界牌误分到 `self`，触发错误事件 `self: 8`
+
+### 现象
+
+- `detail_log.txt` 出现错误事件：
+
+```json
+{"frame_id": 50, "type": "play", "player": "self", "signature": "8", "confidence": 0.8913}
+```
+
+- 同时上下文里真实出牌应是 `right` 的一组牌（`8/9` 组合），不应由 `self` 单独出 `8`。
+
+### 根因
+
+问题发生在座位切分，不在 rank 分类。
+
+1. `detect_seat_for_table_card()` 使用硬边界：
+   - `right_x_min = int(width * 0.70)`（1119 宽时约 `783`）
+2. 该张 `8` 的框中心约 `cx=766`，落在边界左侧，被先判到 `self`。
+3. 旧 `repair_singleton_row_split()` 只在“同一行恰好两家”时修复，三家同排（`left + self + right`）时不触发。
+4. 在稳定器累计下，`self:8` 连续满足 `stable_frames`，最终被发成 `play` 事件。
+
+### 修复
+
+文件：`realtime_card_events.py`  
+函数：`repair_singleton_row_split()`
+
+- 将规则从“仅两家同排”升级为“通用同排单张并回”：
+  - 支持两家、三家或更多席位同排场景；
+  - 当某席位在该排仅 1 张，且与邻侧簇在空间上有足够邻域支持时，回并到邻侧簇席位；
+  - 保留 top-lane 约束，避免跨 lane 误并。
+
+说明：  
+本次最终采用的是通用并回逻辑；中途实验过的定向 `self` 特判规则已撤回，不作为最终方案。
+
+### 验证结果
+
+1. 帧级回归（49/50/51）：
+
+```text
+frame 49: self=8, right=8
+frame 50: self=空, right=8 8 8 9 9 9
+frame 51: self=空, right=8 8 8 9 9 9
+```
+
+2. 事件流回归（`--max-frames 60`）：
+
+- 不再出现 `frame_50 self:8` 事件；
+- 该段事件顺序恢复为：
+  - `right 8 8 8 9 9 9`
+  - `top 7 7 7 7`
+  - `left K K K K`
+  - `left 8`
+
+结论：  
+这是典型的“边界牌 + 同排分裂”问题，修复点应放在 seat split 的同排并回，而不是继续放宽分类或上下文阈值。
+

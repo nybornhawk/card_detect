@@ -14,6 +14,12 @@ python card_plugin/auto_bridge.py --open-browser --bbox 0,0,1119,696 --clear-rep
 python card_plugin/auto_bridge.py --open-browser --bbox 0,0,1119,696 --clear-replay --detail-log replay/debug/detail_log.txt
 ```
 
+仅打开算牌页面（不启动识别，不会持续截屏）：
+
+```powershell
+python card_plugin/ui_only_server.py --open-browser
+```
+
 
 说明：
 - 该命令会同时做两件事：
@@ -61,7 +67,7 @@ python card_plugin/auto_bridge.py --open-browser --bbox 0,0,1119,696 --clear-rep
 - 支持撤销上一步与事件时间线查看。
 - 新增“牌局回放”：可拖动时间轴、上一步/下一步、自动播放（快/中/慢）来复盘每一步。
 - 支持“事件时间线按文本导入”弹窗：按钮位于“最新”后，可直接载入并编辑“最后一局”时间线文本，导入时会覆盖当前时间线（`→` 说明行会自动忽略）。
-- 自动保存“最后一局主牌点数+我的手牌”和“最后一局事件时间线”为本地缓存（localStorage）；刷新页面会自动恢复上一局（含主牌、手牌与时间线）。
+- 当一局中已产生“头游(上游)”和“二游”后，会自动把该局主牌/手牌/事件时间线固化到本地缓存（localStorage）；可通过“加载最后一局”按钮一键恢复并单独复盘分析。
 
 ## 输入示例
 - 出牌串可写：`667788`、`单Q`、`3333红2`、`小王`、`9十JQK`

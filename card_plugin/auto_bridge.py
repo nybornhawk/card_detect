@@ -213,6 +213,12 @@ class BridgeHandler(SimpleHTTPRequestHandler):
             return self._handle_health()
         return super().do_GET()
 
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/control/recognizer":
+            return self._handle_control_recognizer()
+        self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+
     def _write_json(self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -229,6 +235,37 @@ class BridgeHandler(SimpleHTTPRequestHandler):
 
     def _handle_state(self) -> None:
         self._write_json(self.server.state.snapshot())
+
+    def _handle_control_recognizer(self) -> None:
+        try:
+            content_len = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            content_len = 0
+        body = b""
+        if content_len > 0:
+            body = self.rfile.read(content_len)
+        try:
+            payload = json.loads(body.decode("utf-8") or "{}")
+        except Exception:
+            payload = {}
+        action = str(payload.get("action", "")).strip().lower()
+        if action != "stop":
+            return self._write_json(
+                {"ok": False, "error": "unsupported_action", "hint": "use action=stop"},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+
+        stopped = self.server.stop_recognizer()
+        proc = self.server.recognizer_process
+        alive = proc is not None and proc.poll() is None
+        self._write_json(
+            {
+                "ok": True,
+                "action": "stop",
+                "stopped": stopped,
+                "recognizer_alive": alive,
+            }
+        )
 
     def _send_sse(self, payload: dict[str, Any]) -> None:
         seq = int(payload.get("seq", 0))
@@ -278,7 +315,22 @@ class BridgeHTTPServer(ThreadingHTTPServer):
     def __init__(self, server_address: tuple[str, int], state: BridgeState):
         self.state = state
         self.recognizer_process: Optional[subprocess.Popen[str]] = None
+        self._proc_lock = threading.Lock()
         super().__init__(server_address, partial(BridgeHandler, directory=str(PLUGIN_DIR)))
+
+    def stop_recognizer(self) -> bool:
+        with self._proc_lock:
+            proc = self.recognizer_process
+            if proc is None:
+                return False
+            if proc.poll() is not None:
+                return False
+            proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        return True
 
 
 def tail_jsonl_events(

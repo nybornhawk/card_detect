@@ -26,6 +26,14 @@ const STORAGE_KEYS = {
   panelEventsHidden: "gd_panel_events_hidden",
   panelVizHidden: "gd_panel_viz_hidden",
 };
+const LAST_COMPLETED_KEYS = {
+  mainRank: "gd_last_completed_main_rank",
+  handJson: "gd_last_completed_hand_json",
+  handQuickTxt: "gd_last_completed_hand_quick_txt",
+  mainHandTxt: "gd_last_completed_main_hand_txt",
+  timelineTxt: "gd_last_completed_timeline_txt",
+  eventsJson: "gd_last_completed_events_json",
+};
 const HIGH_ACE_STRAIGHT_ORDER = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"];
 const LOW_ACE_STRAIGHT_ORDER = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"];
 const ALLOWED_PLAY_TYPES_TEXT = "单张、对子、三不带、三带二、钢板、三连对、顺子、炸弹";
@@ -233,27 +241,35 @@ function buildTimelineText(events = state.events) {
   return events.map((ev) => eventToTimelineTextLine(ev)).filter(Boolean).join("\n");
 }
 
-function persistLastMainAndHand(mainRank, hand, quickText = "") {
+function persistMainAndHandByKeys(keys, mainRank, hand, quickText = "") {
   const normalized = {};
   for (const key of HAND_KEYS) {
     normalized[key] = Math.max(0, Math.round(Number(hand[key] || 0)));
   }
-  safeStorageSet(STORAGE_KEYS.mainRank, String(mainRank));
-  safeStorageSet(STORAGE_KEYS.handJson, JSON.stringify(normalized));
+  safeStorageSet(keys.mainRank, String(mainRank));
+  safeStorageSet(keys.handJson, JSON.stringify(normalized));
   const quick = String(quickText || "").trim() || handToQuickText(normalized);
-  safeStorageSet(STORAGE_KEYS.handQuickTxt, quick);
+  safeStorageSet(keys.handQuickTxt, quick);
   const txt = `主牌点数: ${mainRank}\n我的手牌: ${handToReadableText(normalized, mainRank)}`;
-  safeStorageSet(STORAGE_KEYS.mainHandTxt, txt);
+  safeStorageSet(keys.mainHandTxt, txt);
+}
+
+function persistTimelineByKeys(keys, events = state.events) {
+  safeStorageSet(keys.timelineTxt, buildTimelineText(events));
+  safeStorageSet(keys.eventsJson, JSON.stringify(events));
+}
+
+function persistLastMainAndHand(mainRank, hand, quickText = "") {
+  persistMainAndHandByKeys(STORAGE_KEYS, mainRank, hand, quickText);
 }
 
 function persistTimelineText(events = state.events) {
-  safeStorageSet(STORAGE_KEYS.timelineTxt, buildTimelineText(events));
-  safeStorageSet(STORAGE_KEYS.eventsJson, JSON.stringify(events));
+  persistTimelineByKeys(STORAGE_KEYS, events);
 }
 
-function loadLastMainAndHandToInputs() {
-  const rank = safeStorageGet(STORAGE_KEYS.mainRank);
-  const handJson = safeStorageGet(STORAGE_KEYS.handJson);
+function loadMainAndHandToInputsByKeys(keys) {
+  const rank = safeStorageGet(keys.mainRank);
+  const handJson = safeStorageGet(keys.handJson);
   if (!rank || !handJson) return;
   if (!STANDARD_RANKS.includes(rank)) return;
 
@@ -278,7 +294,7 @@ function loadLastMainAndHandToInputs() {
     normalized[key] = Math.max(0, Math.min(max, Math.round(raw)));
   }
   setHandToInputs(normalized);
-  const quickStored = String(safeStorageGet(STORAGE_KEYS.handQuickTxt) || "").trim();
+  const quickStored = String(safeStorageGet(keys.handQuickTxt) || "").trim();
   if (els.handQuickInput) {
     els.handQuickInput.value = quickStored || handToQuickText(normalized);
   }
@@ -333,9 +349,64 @@ function normalizeStoredEvents(rawEvents) {
   return normalized;
 }
 
-function restoreLastGameFromStorage() {
+function parseStoredTimelineTextToEvents(rawText) {
+  const text = String(rawText || "");
+  if (!text.trim()) return [];
+  const lines = text.split(/\r?\n/);
+  const importedEvents = [];
+  for (const line of lines) {
+    const parsed = parseTimelineImportLine(line);
+    if (parsed.kind !== "event") continue;
+    if (parsed.eventType === "play") {
+      const cards = parseCards(parsed.raw || "", state.mainRank);
+      if (cards.length === 0) continue;
+      const combo = validatePlayCombo(cards);
+      if (!combo.ok) continue;
+      importedEvents.push({
+        type: "play",
+        player: parsed.player,
+        cards,
+        raw: parsed.raw,
+        note: "",
+      });
+      continue;
+    }
+    if (parsed.eventType === "pass") {
+      importedEvents.push({
+        type: "pass",
+        player: parsed.player,
+        note: parsed.note || "",
+      });
+      continue;
+    }
+    if (parsed.eventType === "void" || parsed.eventType === "fix") {
+      const cards = parseCards(parsed.raw || "", state.mainRank);
+      if (cards.length === 0) continue;
+      importedEvents.push({
+        type: parsed.eventType,
+        player: parsed.player,
+        cards,
+        raw: parsed.raw,
+        note: "",
+      });
+    }
+  }
+  return normalizeStoredEvents(importedEvents);
+}
+
+function coerceStoredEventsPayload(parsed) {
+  if (Array.isArray(parsed)) return parsed;
+  if (parsed && typeof parsed === "object") {
+    if (Array.isArray(parsed.events)) return parsed.events;
+    if (Array.isArray(parsed.timeline)) return parsed.timeline;
+    if (Array.isArray(parsed.data)) return parsed.data;
+  }
+  return [];
+}
+
+function restoreLastGameFromStorage(keys = LAST_COMPLETED_KEYS) {
   stopReplayPlayback();
-  const hand = loadLastMainAndHandToInputs();
+  const hand = loadMainAndHandToInputsByKeys(keys);
   if (!hand) return false;
 
   const total = sum(Object.values(hand));
@@ -345,21 +416,30 @@ function restoreLastGameFromStorage() {
   state.handStageSingleGapSnapshot = buildHandStageSingleGapSnapshot();
   state.started = true;
 
-  const eventsJson = safeStorageGet(STORAGE_KEYS.eventsJson);
+  const eventsJson = safeStorageGet(keys.eventsJson);
   if (!eventsJson) {
-    state.events = [];
-    state.replayIndex = 0;
+    const timelineTxt = safeStorageGet(keys.timelineTxt) || "";
+    const restored = parseStoredTimelineTextToEvents(timelineTxt);
+    state.events = restored;
+    state.replayIndex = restored.length;
     return true;
   }
 
   try {
     const parsed = JSON.parse(eventsJson);
-    const restored = normalizeStoredEvents(parsed);
+    const payload = coerceStoredEventsPayload(parsed);
+    let restored = normalizeStoredEvents(payload);
+    if (restored.length === 0) {
+      const timelineTxt = safeStorageGet(keys.timelineTxt) || "";
+      restored = parseStoredTimelineTextToEvents(timelineTxt);
+    }
     state.events = restored;
     state.replayIndex = restored.length;
   } catch (_) {
-    state.events = [];
-    state.replayIndex = 0;
+    const timelineTxt = safeStorageGet(keys.timelineTxt) || "";
+    const restored = parseStoredTimelineTextToEvents(timelineTxt);
+    state.events = restored;
+    state.replayIndex = restored.length;
   }
   return true;
 }
@@ -589,6 +669,7 @@ function appendPlayEvent(player, cardsText, note = "", options = {}) {
   state.replayIndex = state.events.length;
   if (options.persist !== false) {
     persistTimelineText(state.events);
+    persistCompletedLastGameIfReady(state.events);
   }
 
   if (options.render !== false) {
@@ -775,13 +856,37 @@ function resetAll() {
 }
 
 function loadLastGame() {
-  const ok = restoreLastGameFromStorage();
-  if (!ok) {
-    setMsg("未找到可加载的最后一局，请先完成一局并产生本地记录。", "warn");
+  const okCompleted = restoreLastGameFromStorage(LAST_COMPLETED_KEYS);
+  if (okCompleted) {
+    state.replayIndex = 0;
+    renderAll();
+    if (state.events.length > 0) {
+      setMsg(`已加载最后一局（已产生头游和二游），共${state.events.length}条事件。`, "ok");
+    } else {
+      setMsg("已加载最后一局，但事件为空，因此“上一步/下一步”不会变化。", "warn");
+    }
     return;
   }
-  renderAll();
-  setMsg("已加载最后一局。", "ok");
+
+  // Backward compatibility: old cache schema (not necessarily top2-finished).
+  const okLegacy = restoreLastGameFromStorage(STORAGE_KEYS);
+  if (okLegacy) {
+    state.replayIndex = 0;
+    renderAll();
+    if (state.events.length > 0) {
+      setMsg(`已加载旧缓存的最后一局（兼容模式），共${state.events.length}条事件。`, "warn");
+    } else {
+      setMsg("已加载旧缓存，但事件为空，因此“上一步/下一步”不会变化。", "warn");
+    }
+    return;
+  }
+
+  if (window.location.protocol === "file:") {
+    setMsg("当前是 file:// 打开页面，本地缓存与 http://127.0.0.1:8788 相互隔离。建议改用同一地址访问，或先在当前模式完成一局再加载。", "warn");
+    return;
+  }
+
+  setMsg("未找到可加载的最后一局，请先让某局产生头游和二游后再试。", "warn");
 }
 
 function onEventTypeChange() {
@@ -878,6 +983,7 @@ function onAddEvent() {
   stopReplayPlayback();
   state.replayIndex = state.events.length;
   persistTimelineText(state.events);
+  persistCompletedLastGameIfReady(state.events);
   renderAll();
   setMsg(type === "play" ? "出牌事件已添加。" : type === "pass" ? "过牌事件已添加。" : "事件已添加。", "ok");
 }
@@ -891,6 +997,7 @@ function onUndo() {
   state.events.pop();
   state.replayIndex = Math.min(state.replayIndex, state.events.length);
   persistTimelineText(state.events);
+  persistCompletedLastGameIfReady(state.events);
   renderAll();
   setMsg("已撤销上一步。", "ok");
 }
@@ -1056,6 +1163,7 @@ function importTimelineText(raw) {
   state.events = importedEvents;
   state.replayIndex = state.events.length;
   persistTimelineText(state.events);
+  persistCompletedLastGameIfReady(state.events);
   renderAll();
   setMsg(`已按文本覆盖时间线，共${imported}条${skipped > 0 ? `，忽略${skipped}行` : ""}。`, "ok");
   return true;
@@ -1221,6 +1329,23 @@ function isConsecutiveByOrder(rankKeys, order) {
   for (let i = 1; i < idx.length; i += 1) {
     if (idx[i] !== idx[i - 1] + 1) return false;
   }
+  return true;
+}
+
+function hasTopTwoFinish(finishInfo) {
+  const infos = Object.values(finishInfo || {});
+  const hasFirst = infos.some((it) => Number(it?.rank) === 1);
+  const hasSecond = infos.some((it) => Number(it?.rank) === 2);
+  return hasFirst && hasSecond;
+}
+
+function persistCompletedLastGameIfReady(events = state.events) {
+  if (!state.started || !state.initialHand) return false;
+  const gs = computeGameState(events.length);
+  if (!hasTopTwoFinish(gs.finishInfo)) return false;
+  const quickText = (els.handQuickInput?.value || "").trim();
+  persistMainAndHandByKeys(LAST_COMPLETED_KEYS, state.mainRank, state.initialHand, quickText);
+  persistTimelineByKeys(LAST_COMPLETED_KEYS, events);
   return true;
 }
 

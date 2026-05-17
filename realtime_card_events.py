@@ -323,35 +323,76 @@ def repair_singleton_row_split(by_seat: Dict[str, List[DetectResult]], width: in
         if len(row) < 4:
             continue
         counts = Counter(seat for seat, _ in row)
-        if len(counts) != 2:
+        if len(counts) < 2:
             continue
-        major_seat, major_count = counts.most_common(1)[0]
-        minor_seat, minor_count = min(counts.items(), key=lambda kv: kv[1])
-        if minor_count != 1 or major_count < 3:
-            continue
-
         ordered = sorted(row, key=lambda sd: sd[1].bbox[0])
-        edge_match = ordered[0][0] == minor_seat or ordered[-1][0] == minor_seat
-        if not edge_match:
-            continue
-
-        # Guard against carrying over a far-away stale card from another seat.
-        # Only merge when the minority edge card is spatially close to majority row.
-        minor_idx = 0 if ordered[0][0] == minor_seat else (len(ordered) - 1)
-        neighbor_idx = 1 if minor_idx == 0 else (len(ordered) - 2)
-        mx0, _, mx1, _ = ordered[minor_idx][1].bbox
-        nx0, _, nx1, _ = ordered[neighbor_idx][1].bbox
-        minor_cx = (mx0 + mx1) / 2.0
-        neigh_cx = (nx0 + nx1) / 2.0
-        edge_neighbor_gap = abs(minor_cx - neigh_cx)
+        top_y_max = get_seat_zone_bounds(width, height)["top_y_max"]
         max_merge_gap = max(44, int(round(width * 0.09)))
-        if edge_neighbor_gap > max_merge_gap:
-            continue
+        support_gap = max(max_merge_gap, int(round(width * 0.12)))
 
-        # The minority seat has only one edge card in this row; merge it into majority seat.
-        reassign_item = ordered[minor_idx][1]
-        by_seat[minor_seat].remove(reassign_item)
-        by_seat[major_seat].append(reassign_item)
+        # Generalized repair:
+        # if a seat contributes exactly one card on this row, reassign it to the nearest
+        # neighboring seat when spatial support is strong enough. This works for both
+        # 2-seat rows and 3-seat rows (e.g. left + self + right).
+        singleton_seats = [seat for seat, c in counts.items() if c == 1]
+        for singleton_seat in singleton_seats:
+            singleton_idx = next((i for i, (s, _) in enumerate(ordered) if s == singleton_seat), -1)
+            if singleton_idx < 0:
+                continue
+
+            _, singleton_item = ordered[singleton_idx]
+            sx0, sy0, sx1, sy1 = singleton_item.bbox
+            scx = (sx0 + sx1) / 2.0
+            scy = (sy0 + sy1) / 2.0
+
+            neighbors: List[Tuple[float, int, str, DetectResult]] = []
+            for j, (seat_j, item_j) in enumerate(ordered):
+                if j == singleton_idx:
+                    continue
+                jx0, _, jx1, _ = item_j.bbox
+                jcx = (jx0 + jx1) / 2.0
+                neighbors.append((abs(jcx - scx), j, seat_j, item_j))
+            if not neighbors:
+                continue
+            neighbors.sort(key=lambda x: x[0])
+
+            nearest_dist, _, target_seat, target_item = neighbors[0]
+            if target_seat == singleton_seat:
+                continue
+            if counts[target_seat] < 2:
+                continue
+            if nearest_dist > max_merge_gap:
+                continue
+
+            tx0, ty0, tx1, ty1 = target_item.bbox
+            tcx = (tx0 + tx1) / 2.0
+            direction = 1.0 if tcx >= scx else -1.0
+
+            # Need at least one additional same-seat neighbor on the same side,
+            # indicating a local seat cluster instead of isolated coincidence.
+            directional_support = 0
+            for _, _, seat_j, item_j in neighbors:
+                if seat_j != target_seat:
+                    continue
+                jx0, _, jx1, _ = item_j.bbox
+                jcx = (jx0 + jx1) / 2.0
+                delta = jcx - scx
+                if delta * direction <= 0:
+                    continue
+                if abs(delta) <= support_gap:
+                    directional_support += 1
+            if directional_support < 1:
+                continue
+
+            # Keep top-lane cards in top lane; avoid cross-lane reassignment.
+            singleton_is_top = scy < top_y_max
+            target_is_top = ((ty0 + ty1) / 2.0) < top_y_max
+            if singleton_is_top != target_is_top:
+                continue
+
+            by_seat[singleton_seat].remove(singleton_item)
+            by_seat[target_seat].append(singleton_item)
+            break
 
 
 def split_table_by_seat(results: List[DetectResult], width: int, height: int) -> Dict[str, List[DetectResult]]:
