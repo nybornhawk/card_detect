@@ -210,9 +210,17 @@ def extract_foreground_mask(crop_rgb: np.ndarray) -> np.ndarray | None:
     mx = np.maximum.reduce([r, g, b])
     mn = np.minimum.reduce([r, g, b])
 
-    # Black-ish ink and red-ish ink on white cards.
+    # Black-ish ink and deep red ink on white cards.
+    # Red gate is intentionally strict to avoid warm animation tint being
+    # treated as foreground glyph strokes.
     black = (mx < 170) & ((mx - mn) < 65)
-    red = (r > 85) & ((r - g) > 8) & ((r - b) > 8)
+    red = (
+        (r > 125)
+        & ((r - g) > 36)
+        & ((r - b) > 36)
+        & (g < 170)
+        & (b < 170)
+    )
     fg = black | red
     fg = ndi.binary_opening(fg, structure=np.ones((2, 2)))
     fg = ndi.binary_closing(fg, structure=np.ones((2, 2)))
@@ -818,9 +826,15 @@ def build_text_mask_near_cards(img: np.ndarray) -> np.ndarray:
     mx = np.maximum.reduce([r, g, b])
     mn = np.minimum.reduce([r, g, b])
     black = (mx < 170) & ((mx - mn) < 65)
-    # Keep red text/suit strokes, but suppress transient warm-color overlays
-    # that can flood-fill top-center card lanes in prompt animation frames.
-    red = (r > 110) & ((r - g) > 16) & ((r - b) > 14) & (mx < 245)
+    # Keep only deep red text/suit strokes; suppress warm animation tint.
+    red = (
+        (r > 130)
+        & ((r - g) > 34)
+        & ((r - b) > 30)
+        & (g < 175)
+        & (b < 175)
+        & (mx < 245)
+    )
 
     text = (black | red) & card_zone
     text = ndi.binary_opening(text, structure=np.ones((2, 2)))

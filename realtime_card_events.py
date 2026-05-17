@@ -989,7 +989,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--init-hand-min-frame",
         type=int,
-        default=5,
+        default=0,
         help="Do not emit init_hand before this frame index (set 0 to disable).",
     )
     p.add_argument(
