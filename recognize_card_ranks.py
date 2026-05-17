@@ -498,6 +498,24 @@ def classify_trump_digit(
     return best_rank, best_score
 
 
+def trump_crop_red_fraction(crop_rgb: np.ndarray) -> float:
+    """Estimate red-ink dominance inside trump indicator crop."""
+    if crop_rgb.size == 0:
+        return 0.0
+    r = crop_rgb[:, :, 0]
+    g = crop_rgb[:, :, 1]
+    b = crop_rgb[:, :, 2]
+
+    # Focus on non-white pixels to avoid white background overwhelming the score.
+    nonwhite = (r < 245) | (g < 245) | (b < 245)
+    denom = int(nonwhite.sum())
+    if denom == 0:
+        return 0.0
+
+    red = (r > 115) & ((r - g) > 18) & ((r - b) > 18) & nonwhite
+    return float(red.sum() / denom)
+
+
 def crop_ref_bbox(img: np.ndarray, bbox_ref: Tuple[int, int, int, int]) -> np.ndarray:
     h, w = img.shape[:2]
     sx = w / REFERENCE_W
@@ -519,13 +537,25 @@ def detect_trump_rank(
     if not trump_templates:
         return None, 0.0
 
-    left_pred = classify_trump_digit(crop_ref_bbox(img, TRUMP_BOX_LEFT), trump_templates)
-    right_pred = classify_trump_digit(crop_ref_bbox(img, TRUMP_BOX_RIGHT), trump_templates)
+    left_crop = crop_ref_bbox(img, TRUMP_BOX_LEFT)
+    right_crop = crop_ref_bbox(img, TRUMP_BOX_RIGHT)
+    left_pred = classify_trump_digit(left_crop, trump_templates)
+    right_pred = classify_trump_digit(right_crop, trump_templates)
     if left_pred is None or right_pred is None:
         return None, 0.0
     l_rank, l_score = left_pred
     r_rank, r_score = right_pred
     if l_rank != r_rank:
+        # Mismatch fallback:
+        # in observed failure cases, one indicator is gray-ish and one remains red.
+        # Prefer the redder side and use its own confidence.
+        l_red = trump_crop_red_fraction(left_crop)
+        r_red = trump_crop_red_fraction(right_crop)
+        red_margin = 0.05
+        if l_red >= r_red + red_margin:
+            return (l_rank, float(l_score)) if l_score >= min_score else (None, 0.0)
+        if r_red >= l_red + red_margin:
+            return (r_rank, float(r_score)) if r_score >= min_score else (None, 0.0)
         return None, 0.0
     conf = float((l_score + r_score) / 2.0)
     if conf < min_score:
@@ -533,10 +563,24 @@ def detect_trump_rank(
     return l_rank, conf
 
 
+def get_hand_edge_roi_bounds(img_h: int) -> Tuple[int, int]:
+    """Return vertical ROI bounds used by hand-edge detection."""
+    return int(img_h * 0.43), int(img_h * 0.92)
+
+
+def get_hand_top_candidate_y_bounds(img_h: int) -> Tuple[int, int]:
+    """Return absolute y-range used by hand top-candidate filtering."""
+    return int(img_h * 0.41), int(img_h * 0.82)
+
+
+def get_table_candidate_roi_bounds(img_w: int, img_h: int) -> Tuple[int, int, int, int]:
+    """Return (x_min, y_min, x_max, y_max) for table candidate ROI."""
+    return int(img_w * 0.11), int(img_h * 0.22), int(img_w * 0.89), int(img_h * 0.46)
+
+
 def find_hand_card_edges(img: np.ndarray) -> Tuple[np.ndarray, int, int, List[int]]:
     h, w = img.shape[:2]
-    y0 = int(h * 0.45)
-    y1 = int(h * 0.92)
+    y0, y1 = get_hand_edge_roi_bounds(h)
     roi = img[y0:y1]
 
     white = (roi[:, :, 0] > 210) & (roi[:, :, 1] > 210) & (roi[:, :, 2] > 210)
@@ -575,10 +619,7 @@ def detect_card_tops_for_edge(
     dedupe_gap = max(16, scaled(30, img_w))
     expected_step = max(24, scaled(42, img_w))
 
-    # Allow the top visible hand card in tall stacks (e.g. 6-of-a-kind) to enter
-    # candidates; 0.49h was clipping the highest one in some replays.
-    y_low = int(img_h * 0.44)
-    y_high = int(img_h * 0.82)
+    y_low, y_high = get_hand_top_candidate_y_bounds(img_h)
 
     candidates: List[Tuple[Tuple[float, float, float, float], List[int]]] = []
     for off in offsets:
@@ -871,6 +912,60 @@ def suppress_right_jiabei_button(mask: np.ndarray, img: np.ndarray) -> np.ndarra
         sy0 = max(0, yy0 - pad)
         sy1 = min(h, yy1 + pad)
         out[sy0:sy1, sx0:sx1] = False
+
+    return ensure_uint8_binary(out)
+
+
+def suppress_center_bomb_overlay(mask: np.ndarray, img: np.ndarray) -> np.ndarray:
+    """
+    Remove center-lane bomb/explosion overlay fragments from table text mask.
+
+    Explosion effects can inject large warm-color strokes over self-center cards
+    for 1-2 frames, merging multiple ranks into oversized components.
+    """
+    out = ensure_uint8_binary(mask).astype(bool)
+    if out.sum() == 0:
+        return ensure_uint8_binary(out)
+
+    h, w = img.shape[:2]
+    r = img[:, :, 0]
+    g = img[:, :, 1]
+    b = img[:, :, 2]
+    mx = np.maximum.reduce([r, g, b])
+
+    # Warm/orange-red effect pixels around center bomb animation.
+    warm = (
+        (r > 150)
+        & (g > 80)
+        & (b < 170)
+        & ((r - g) > 8)
+        & ((r - b) > 20)
+        & (mx > 175)
+    )
+    lane = np.zeros_like(warm, dtype=bool)
+    lane[int(h * 0.16) : int(h * 0.50), int(w * 0.34) : int(w * 0.67)] = True
+    warm &= lane
+
+    labels, n = ndi.label(warm)
+    if n <= 0:
+        return ensure_uint8_binary(out)
+    objects = ndi.find_objects(labels)
+
+    for i in range(1, n + 1):
+        sl = objects[i - 1]
+        if sl is None:
+            continue
+        yy0, yy1 = sl[0].start, sl[0].stop
+        xx0, xx1 = sl[1].start, sl[1].stop
+        bw = xx1 - xx0
+        bh = yy1 - yy0
+        area = int((labels[sl] == i).sum())
+        if bw < max(18, scaled(20, w)) or bh < max(12, scaled(14, w)) or area < max(140, scaled(150, w)):
+            continue
+
+        comp = labels == i
+        comp = ndi.binary_dilation(comp, structure=np.ones((3, 3)))
+        out[comp] = False
 
     return ensure_uint8_binary(out)
 
@@ -1280,6 +1375,7 @@ def detect_table_ranks(
     text = build_text_mask_near_cards(img)
     text, prompt_removed_mask = suppress_action_prompt_buttons(text, img, return_removed=True)
     text = suppress_right_jiabei_button(text, img)
+    text = suppress_center_bomb_overlay(text, img)
     text = suppress_thin_horizontal_bridges(text)
 
     labels, n = ndi.label(text)
@@ -1297,11 +1393,7 @@ def detect_table_ranks(
     joker_tall_min_bh = max(48, scaled(58, w))
     joker_tall_max_bh = max(joker_tall_min_bh + 1, scaled(95, w))
 
-    y_min = int(h * 0.22)
-    y_max = int(h * 0.46)
-    # Narrow table candidate ROI horizontally to reduce side UI interference.
-    x_min = int(w * 0.11)
-    x_max = int(w * 0.89)
+    x_min, y_min, x_max, y_max = get_table_candidate_roi_bounds(w, h)
     top_center_joker_y_max = int(h * 0.36)
     top_center_joker_x_min = int(w * 0.36)
     top_center_joker_x_max = int(w * 0.64)
@@ -1866,6 +1958,23 @@ def detect_table_ranks(
     wide_blob_seg_max_w = max(24, scaled(24, w))
     wide_blob_seg_min_aspect = 1.20
     wide_blob_local_gap = max(12, scaled(14, w))
+    # Detect center warm explosion activity (e.g., bomb animation) and only
+    # then relax wide-blob rescue for self-center merged components.
+    rr = img[:, :, 0]
+    gg = img[:, :, 1]
+    bb = img[:, :, 2]
+    mm = np.maximum.reduce([rr, gg, bb])
+    warm_center = (
+        (rr > 150)
+        & (gg > 80)
+        & (bb < 170)
+        & ((rr - gg) > 8)
+        & ((rr - bb) > 20)
+        & (mm > 175)
+    )
+    warm_lane = np.zeros_like(warm_center, dtype=bool)
+    warm_lane[int(h * 0.16) : int(h * 0.50), int(w * 0.34) : int(w * 0.67)] = True
+    bomb_center_active = float((warm_center & warm_lane).mean()) >= 0.006
 
     def has_local_detection_for_blob(x0: int, y0: int, x1: int, y1: int) -> bool:
         for it in out:
@@ -1882,7 +1991,20 @@ def detect_table_ranks(
     ) -> DetectResult | None:
         if cid in consumed_component_ids:
             return None
-        if bw < wide_blob_min_bw or bw > wide_blob_max_bw:
+        cx_blob = (x0 + x1) / 2.0
+        center_blob = (
+            int(w * 0.38) <= cx_blob <= int(w * 0.62)
+            and int(h * 0.22) <= y0 <= int(h * 0.46)
+        )
+        local_max_bw = wide_blob_max_bw
+        local_min_score = wide_blob_min_score
+        local_min_white = wide_blob_min_white
+        if bomb_center_active and center_blob:
+            local_max_bw = max(local_max_bw, scaled(128, w))
+            local_min_score = min(local_min_score, 0.66)
+            local_min_white = min(local_min_white, 0.34)
+
+        if bw < wide_blob_min_bw or bw > local_max_bw:
             return None
         if bh < wide_blob_min_bh or bh > wide_blob_max_bh:
             return None
@@ -1915,7 +2037,10 @@ def detect_table_ranks(
         best: DetectResult | None = None
         for sx0, sx1 in segments:
             sw = sx1 - sx0
-            if sw < wide_blob_seg_min_w or sw > wide_blob_seg_max_w:
+            seg_max_w = wide_blob_seg_max_w
+            if bomb_center_active and center_blob:
+                seg_max_w = max(seg_max_w, scaled(30, w))
+            if sw < wide_blob_seg_min_w or sw > seg_max_w:
                 continue
             pad = max(1, scaled(1, w))
             xx0 = max(0, x0 + sx0 - pad)
@@ -1931,7 +2056,7 @@ def detect_table_ranks(
             if pred is None:
                 continue
             rank, score = pred
-            if rank in {"JOKER", "BLACK_JOKER", "RED_JOKER"} or score < wide_blob_min_score:
+            if rank in {"JOKER", "BLACK_JOKER", "RED_JOKER"} or score < local_min_score:
                 continue
 
             if not table_context_ok(
@@ -1939,11 +2064,11 @@ def detect_table_ranks(
                 xx0,
                 yy0,
                 xx1,
-                yy1,
-                score,
-                strict_min_white=wide_blob_min_white,
-                prompt_removed_mask=prompt_removed_mask,
-            ):
+                    yy1,
+                    score,
+                    strict_min_white=local_min_white,
+                    prompt_removed_mask=prompt_removed_mask,
+                ):
                 continue
 
             cand = DetectResult(rank=rank, score=score, bbox=(xx0, yy0, xx1, yy1))

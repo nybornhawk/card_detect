@@ -244,21 +244,37 @@ def detect_action_prompt_overlay(frame: np.ndarray) -> Tuple[bool, float, float]
     return has_overlay, blue_frac, yellow_frac
 
 
+def get_seat_zone_bounds(width: int, height: int) -> Dict[str, int]:
+    """Return seat-zone boundary parameters used by seat assignment."""
+    return {
+        "left_x_max": int(width * 0.30),
+        "right_x_min": int(width * 0.70),
+        "top_y_max": int(height * 0.36),
+        "seat_y_max": int(height * 0.72),
+    }
+
+
+def get_table_hand_split_y(height: int) -> int:
+    """Return split line used to reject hand-area leakage in table seats."""
+    return int(round(height * 0.43))
+
+
 def detect_seat_for_table_card(bbox: Tuple[int, int, int, int], width: int, height: int) -> str:
     x0, y0, x1, y1 = bbox
     cx = (x0 + x1) / 2.0
     cy = (y0 + y1) / 2.0
 
+    b = get_seat_zone_bounds(width, height)
     # Keep top boundary a bit lower (in screen coordinates) to absorb
-    # top-seat rank+level overlays (e.g. "Q" with "级") that may extend down.
-    top_y_max = height * 0.36
-    if cx < width * 0.30 and cy < height * 0.72:
+    # top-seat rank+level overlays that may extend down.
+    top_y_max = b["top_y_max"]
+    if cx < b["left_x_max"] and cy < b["seat_y_max"]:
         return "left"
-    if cx > width * 0.70 and cy < height * 0.72:
+    if cx > b["right_x_min"] and cy < b["seat_y_max"]:
         return "right"
     if cy < top_y_max:
         return "top"
-    if width * 0.30 <= cx <= width * 0.70 and top_y_max <= cy < height * 0.72:
+    if b["left_x_max"] <= cx <= b["right_x_min"] and top_y_max <= cy < b["seat_y_max"]:
         return "self"
     return "unknown"
 
@@ -347,7 +363,7 @@ def split_table_by_seat(results: List[DetectResult], width: int, height: int) ->
 
     # Guard against hand-area leakage near the lower table boundary.
     # Side seats and self seat should stay above the hand-top split line.
-    table_hand_split_y = int(round(height * 0.43))
+    table_hand_split_y = get_table_hand_split_y(height)
     by_seat["self"] = [d for d in by_seat["self"] if d.bbox[1] < table_hand_split_y]
     by_seat["left"] = [d for d in by_seat["left"] if d.bbox[1] < table_hand_split_y]
     by_seat["right"] = [d for d in by_seat["right"] if d.bbox[1] < table_hand_split_y]
@@ -662,6 +678,24 @@ def repair_low_confidence_by_pattern(
             )
         )
     return patched
+
+
+def suppress_mixed_joker_with_nonjoker(results: List[DetectResult]) -> List[DetectResult]:
+    """
+    If a detection group mixes jokers with non-jokers, keep jokers only.
+
+    This avoids pattern-repair rewriting cases like RED_JOKER + Q into
+    RED_JOKER + RED_JOKER. Same rule applies to BLACK_JOKER/JOKER.
+    """
+    if len(results) <= 1:
+        return results
+    has_joker = any(r.rank in JOKER_RANKS for r in results)
+    if not has_joker:
+        return results
+    has_non_joker = any(r.rank not in JOKER_RANKS for r in results)
+    if not has_non_joker:
+        return results
+    return [r for r in results if r.rank in JOKER_RANKS]
 
 
 def uniform_cards_token(cards: List[CardItem]) -> str:
@@ -1032,6 +1066,7 @@ def main() -> None:
     seat_latch = StableLatch(SEATS, args.stable_frames)
     seat_peak_cards: Dict[str, List[CardItem]] = {s: [] for s in SEATS}
     seat_peak_conf: Dict[str, float] = {s: 0.0 for s in SEATS}
+    seat_pending_clear_hits: Dict[str, int] = {s: 0 for s in SEATS}
     trump_candidate = trump_rank or ""
     trump_candidate_cnt = 0
     trump_delay_frames = int(round(max(0.0, args.trump_detect_delay_sec) * max(0.1, args.fps)))
@@ -1308,6 +1343,7 @@ def main() -> None:
         for seat in SEATS:
             seat_results = repair_singleton_rank_outlier(by_seat[seat])
             seat_results = suppress_vertical_same_rank_duplicates(seat_results)
+            seat_results = suppress_mixed_joker_with_nonjoker(seat_results)
             seat_results = repair_low_confidence_by_pattern(seat_results)
             seat_results = suppress_vertical_same_rank_duplicates(seat_results)
             seat_cards = cards_from_results_in_table_order(seat_results)
@@ -1326,24 +1362,36 @@ def main() -> None:
             prev_sig = seat_latch.emitted_sig[seat]
             if seat_sig == "":
                 if prev_sig != "":
-                    event = Event(
-                        ts=time.time(),
-                        frame_id=frame_id,
-                        event_id=0,
-                        frame_event_idx=0,
-                        type="clear",
-                        player=seat,
-                        cards=[],
-                        signature="",
-                        confidence=0.0,
-                        trump_rank=trump_rank or "",
-                    )
-                    emit_with_ids(event)
+                    seat_pending_clear_hits[seat] = seat_pending_clear_hits.get(seat, 0) + 1
+                    prev_tokens = [t for t in prev_sig.split(" ") if t]
+                    prev_uniform_token = prev_tokens[0] if prev_tokens else ""
+                    prev_is_uniform = bool(prev_tokens) and all(t == prev_uniform_token for t in prev_tokens)
+                    # Extra one-shot grace for same-rank 4+ combos to reduce
+                    # transient false clear under short animation occlusions.
+                    clear_hold_hits = 2 if (prev_is_uniform and len(prev_tokens) >= 4) else 1
+                    if seat_pending_clear_hits[seat] >= clear_hold_hits:
+                        event = Event(
+                            ts=time.time(),
+                            frame_id=frame_id,
+                            event_id=0,
+                            frame_event_idx=0,
+                            type="clear",
+                            player=seat,
+                            cards=[],
+                            signature="",
+                            confidence=0.0,
+                            trump_rank=trump_rank or "",
+                        )
+                        emit_with_ids(event)
+                    else:
+                        continue
                 seat_peak_cards[seat] = []
                 seat_peak_conf[seat] = 0.0
+                seat_pending_clear_hits[seat] = 0
                 seat_latch.mark_emitted(seat, seat_sig)
                 continue
 
+            seat_pending_clear_hits[seat] = 0
             event = Event(
                 ts=time.time(),
                 frame_id=frame_id,
