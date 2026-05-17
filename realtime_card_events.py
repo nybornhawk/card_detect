@@ -965,8 +965,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--trump-detect-delay-sec",
         type=float,
-        default=2.3,
-        help="Delay seconds before reading top-left trump indicator (avoid opening animation noise).",
+        default=0.0,
+        help="Optional delay seconds before reading top-left trump indicator.",
     )
     p.add_argument(
         "--trump-stable-frames",
@@ -1123,7 +1123,6 @@ def main() -> None:
     trump_candidate = trump_rank or ""
     trump_candidate_cnt = 0
     trump_delay_frames = int(round(max(0.0, args.trump_detect_delay_sec) * max(0.1, args.fps)))
-    earliest_trump_stable_frame = trump_delay_frames + max(1, args.trump_stable_frames) - 1
     init_hand_done = False
     pending_init: Event | None = None
     pending_init_frame: np.ndarray | None = None
@@ -1180,6 +1179,11 @@ def main() -> None:
                 else:
                     trump_candidate = detected_rank
                     trump_candidate_cnt = 1
+            else:
+                # Require consecutive stable frames to confirm trump rank.
+                trump_candidate = ""
+                trump_candidate_cnt = 0
+            if detected_rank:
                 if (
                     trump_candidate_cnt >= max(1, args.trump_stable_frames)
                     and detected_rank != trump_rank
@@ -1314,8 +1318,6 @@ def main() -> None:
             wait_timeout = False
             if args.init_hand_max_wait_frames >= 0 and pending_init.hand_snapshot_frame_id is not None:
                 timeout_frame = pending_init.hand_snapshot_frame_id + args.init_hand_max_wait_frames
-                if not bool(args.trump_rank):
-                    timeout_frame = max(timeout_frame, earliest_trump_stable_frame)
                 wait_timeout = (
                     frame_id >= timeout_frame
                 )
