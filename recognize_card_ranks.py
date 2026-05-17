@@ -1980,9 +1980,16 @@ def detect_table_ranks(
 
             ctx_x1 = min(w, xx1 + scaled(26, w))
             ctx_top = white_context_fraction(img[yy0:yy1, xx0:ctx_x1])
-            if ctx_top < 0.50:
+            joker_score = joker_template_score(img[yy0:yy1, xx0:xx1], templates)
+            if joker_score < 0.52:
                 continue
-            if joker_template_score(img[yy0:yy1, xx0:xx1], templates) < 0.52:
+            # Tight fallback for top-center joker:
+            # keep the default white-context floor, but allow a slightly lower one
+            # for very high-confidence joker matches.
+            ctx_top_min = 0.50
+            if score >= 0.90 and joker_score >= 0.90:
+                ctx_top_min = 0.40
+            if ctx_top < ctx_top_min:
                 continue
 
         out.append(DetectResult(rank=rank, score=score, bbox=(xx0, yy0, xx1, yy1)))

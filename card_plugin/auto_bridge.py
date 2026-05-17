@@ -51,7 +51,8 @@ def card_token_power(token: str, main_rank: str) -> tuple[int, int]:
     if token == main_rank:
         return (2, 0)
     if token in BASE_RANK_ORDER_DESC:
-        return (1, BASE_RANK_ORDER_DESC.index(token))
+        # Smaller index means stronger rank in BASE_RANK_ORDER_DESC.
+        return (1, -BASE_RANK_ORDER_DESC.index(token))
     return (0, 0)
 
 
