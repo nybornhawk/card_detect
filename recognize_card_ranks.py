@@ -516,6 +516,29 @@ def trump_crop_red_fraction(crop_rgb: np.ndarray) -> float:
     return float(red.sum() / denom)
 
 
+def trump_crop_color_active_fraction(crop_rgb: np.ndarray) -> float:
+    """
+    Estimate active color-ink dominance (red or blue) inside trump indicator crop.
+
+    Gray-ish indicator should score low; red/blue highlighted indicator should score high.
+    """
+    if crop_rgb.size == 0:
+        return 0.0
+    r = crop_rgb[:, :, 0]
+    g = crop_rgb[:, :, 1]
+    b = crop_rgb[:, :, 2]
+
+    nonwhite = (r < 245) | (g < 245) | (b < 245)
+    denom = int(nonwhite.sum())
+    if denom == 0:
+        return 0.0
+
+    red = (r > 115) & ((r - g) > 18) & ((r - b) > 18) & nonwhite
+    blue = (b > 95) & ((b - r) > 12) & ((b - g) > 8) & nonwhite
+    active = red | blue
+    return float(active.sum() / denom)
+
+
 def crop_ref_bbox(img: np.ndarray, bbox_ref: Tuple[int, int, int, int]) -> np.ndarray:
     h, w = img.shape[:2]
     sx = w / REFERENCE_W
@@ -547,14 +570,15 @@ def detect_trump_rank(
     r_rank, r_score = right_pred
     if l_rank != r_rank:
         # Mismatch fallback:
-        # in observed failure cases, one indicator is gray-ish and one remains red.
-        # Prefer the redder side and use its own confidence.
-        l_red = trump_crop_red_fraction(left_crop)
-        r_red = trump_crop_red_fraction(right_crop)
-        red_margin = 0.05
-        if l_red >= r_red + red_margin:
+        # one side can be active-colored (red or blue), while the other is gray-ish.
+        # Prefer the more color-active side and use its own confidence.
+        l_active = trump_crop_color_active_fraction(left_crop)
+        r_active = trump_crop_color_active_fraction(right_crop)
+        active_margin = 0.04
+        active_min = 0.08
+        if l_active >= active_min and l_active >= r_active + active_margin:
             return (l_rank, float(l_score)) if l_score >= min_score else (None, 0.0)
-        if r_red >= l_red + red_margin:
+        if r_active >= active_min and r_active >= l_active + active_margin:
             return (r_rank, float(r_score)) if r_score >= min_score else (None, 0.0)
         return None, 0.0
     conf = float((l_score + r_score) / 2.0)
@@ -621,7 +645,7 @@ def detect_card_tops_for_edge(
 
     y_low, y_high = get_hand_top_candidate_y_bounds(img_h)
 
-    candidates: List[Tuple[Tuple[float, float, float, float], List[int]]] = []
+    candidates: List[Tuple[Tuple[float, float, float, float, float], List[int], float, int]] = []
     for off in offsets:
         x0 = min(img_w - 1, edge_x + off)
         x1 = min(img_w, x0 + strip_w)
@@ -664,12 +688,31 @@ def detect_card_tops_for_edge(
         off_bias = max(0.0, 1.2 - 0.06 * float(off_distance))
         stability_score = regularity + 3.0 * float(len(deduped)) + off_bias
         key = (multi_flag, stability_score, regularity, -float(off_distance), -float(first_y))
-        candidates.append((key, deduped))
+        candidates.append((key, deduped, stability_score, first_y))
 
     if not candidates:
         return []
     candidates.sort(key=lambda x: x[0], reverse=True)
-    best_starts = candidates[0][1]
+    best_key, best_starts, best_stability, best_first_y = candidates[0]
+
+    # Occlusion-aware fallback:
+    # top rank in a column can be partly covered by corner UI icon, producing a
+    # near-tied candidate whose first top is one step higher. Prefer that
+    # higher-start candidate when its stability is still close to the best one.
+    if len(best_starts) >= 2:
+        expected_step = max(24, scaled(42, img_w))
+        stability_tol = 0.35
+        min_top_gain = max(10, int(round(expected_step * 0.6)))
+        higher_candidates = [
+            c
+            for c in candidates[1:]
+            if len(c[1]) >= 2
+            and c[3] <= best_first_y - min_top_gain
+            and c[2] >= best_stability - stability_tol
+        ]
+        if higher_candidates:
+            higher_candidates.sort(key=lambda c: (c[3], -c[2]))
+            best_starts = higher_candidates[0][1]
     return best_starts
 
 

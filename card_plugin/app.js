@@ -23,6 +23,7 @@ const STORAGE_KEYS = {
   mainHandTxt: "gd_last_main_hand_txt",
   timelineTxt: "gd_last_timeline_txt",
   eventsJson: "gd_last_events_json",
+  updatedAt: "gd_last_updated_at",
   panelEventsHidden: "gd_panel_events_hidden",
   panelVizHidden: "gd_panel_viz_hidden",
 };
@@ -33,6 +34,7 @@ const LAST_COMPLETED_KEYS = {
   mainHandTxt: "gd_last_completed_main_hand_txt",
   timelineTxt: "gd_last_completed_timeline_txt",
   eventsJson: "gd_last_completed_events_json",
+  updatedAt: "gd_last_completed_updated_at",
 };
 const HIGH_ACE_STRAIGHT_ORDER = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"];
 const LOW_ACE_STRAIGHT_ORDER = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"];
@@ -252,11 +254,23 @@ function persistMainAndHandByKeys(keys, mainRank, hand, quickText = "") {
   safeStorageSet(keys.handQuickTxt, quick);
   const txt = `主牌点数: ${mainRank}\n我的手牌: ${handToReadableText(normalized, mainRank)}`;
   safeStorageSet(keys.mainHandTxt, txt);
+  if (keys.updatedAt) {
+    safeStorageSet(keys.updatedAt, String(Date.now()));
+  }
 }
 
 function persistTimelineByKeys(keys, events = state.events) {
   safeStorageSet(keys.timelineTxt, buildTimelineText(events));
   safeStorageSet(keys.eventsJson, JSON.stringify(events));
+  if (keys.updatedAt) {
+    safeStorageSet(keys.updatedAt, String(Date.now()));
+  }
+}
+
+function getSnapshotUpdatedAt(keys) {
+  if (!keys || !keys.updatedAt) return 0;
+  const raw = Number(safeStorageGet(keys.updatedAt) || 0);
+  return Number.isFinite(raw) ? raw : 0;
 }
 
 function persistLastMainAndHand(mainRank, hand, quickText = "") {
@@ -856,27 +870,36 @@ function resetAll() {
 }
 
 function loadLastGame() {
-  const okCompleted = restoreLastGameFromStorage(LAST_COMPLETED_KEYS);
-  if (okCompleted) {
-    state.replayIndex = 0;
-    renderAll();
-    if (state.events.length > 0) {
-      setMsg(`已加载最后一局（已产生头游和二游），共${state.events.length}条事件。`, "ok");
-    } else {
-      setMsg("已加载最后一局，但事件为空，因此“上一步/下一步”不会变化。", "warn");
-    }
-    return;
+  const completedTs = getSnapshotUpdatedAt(LAST_COMPLETED_KEYS);
+  const legacyTs = getSnapshotUpdatedAt(STORAGE_KEYS);
+  const candidates = [
+    { keys: LAST_COMPLETED_KEYS, kind: "completed", ts: completedTs },
+    { keys: STORAGE_KEYS, kind: "legacy", ts: legacyTs },
+  ];
+  candidates.sort((a, b) => b.ts - a.ts);
+  // Backward compatibility:
+  // when no timestamp is available in old cache, keep historical preference
+  // to completed snapshot first.
+  if (completedTs <= 0 && legacyTs <= 0) {
+    candidates[0] = { keys: LAST_COMPLETED_KEYS, kind: "completed", ts: 0 };
+    candidates[1] = { keys: STORAGE_KEYS, kind: "legacy", ts: 0 };
   }
 
-  // Backward compatibility: old cache schema (not necessarily top2-finished).
-  const okLegacy = restoreLastGameFromStorage(STORAGE_KEYS);
-  if (okLegacy) {
+  for (const candidate of candidates) {
+    const ok = restoreLastGameFromStorage(candidate.keys);
+    if (!ok) continue;
     state.replayIndex = 0;
     renderAll();
     if (state.events.length > 0) {
-      setMsg(`已加载旧缓存的最后一局（兼容模式），共${state.events.length}条事件。`, "warn");
+      if (candidate.kind === "completed") {
+        setMsg(`已加载最后一局（已产生头游和二游），共${state.events.length}条事件。`, "ok");
+      } else {
+        setMsg(`已加载最近缓存的一局（兼容模式），共${state.events.length}条事件。`, "warn");
+      }
+    } else if (candidate.kind === "completed") {
+      setMsg("已加载最后一局，但事件为空，因此“上一步/下一步”不会变化。", "warn");
     } else {
-      setMsg("已加载旧缓存，但事件为空，因此“上一步/下一步”不会变化。", "warn");
+      setMsg("已加载最近缓存的一局，但事件为空，因此“上一步/下一步”不会变化。", "warn");
     }
     return;
   }

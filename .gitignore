@@ -29,6 +29,7 @@ dist-ssr
 *.JPEG
 
 replay/
+later_to_analyse/
 __pycache__/
 *.pyc
 /*.png

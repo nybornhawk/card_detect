@@ -637,6 +637,18 @@ def best_pattern_match(
     return best_name, best_target
 
 
+def detect_table_play_pattern(cards: List[CardItem]) -> str:
+    """Return matched play pattern name for table cards, or empty string if invalid."""
+    if not cards:
+        return ""
+    wildcard_count = sum(1 for c in cards if c.wildcard)
+    fixed_counts = Counter(c.rank for c in cards if not c.wildcard)
+    matched = best_pattern_match(fixed_counts, wildcard_count, len(cards))
+    if matched is None:
+        return ""
+    return matched[0]
+
+
 def repair_low_confidence_by_pattern(
     results: List[DetectResult], low_conf_threshold: float = 0.80, max_adjustable: int = 3
 ) -> List[DetectResult]:
@@ -1397,6 +1409,24 @@ def main() -> None:
                 seat_peak_conf,
             )
             seat_sig = cards_signature(seat_cards)
+            if seat_sig != "":
+                pattern_name = detect_table_play_pattern(seat_cards)
+                if pattern_name == "":
+                    append_line(
+                        detail_log_path,
+                        json.dumps(
+                            {
+                                "type": "seat_play_dropped_invalid_pattern",
+                                "frame_id": frame_id,
+                                "seat": seat,
+                                "signature": seat_sig,
+                                "cards": [asdict(c) for c in seat_cards],
+                                "confidence": round(seat_conf, 4),
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
+                    continue
             if not seat_latch.update(seat, seat_sig):
                 continue
 
