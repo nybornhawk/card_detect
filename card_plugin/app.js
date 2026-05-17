@@ -193,7 +193,9 @@ function handToReadableText(hand, mainRank) {
 }
 
 function handToQuickText(hand) {
-  const order = [...STANDARD_RANKS, "H_MAIN", "SJ", "BJ"];
+  const baseDesc = ["A", "K", "Q", "J", "10", "9", "8", "7", "6", "5", "4", "3", "2"];
+  const nonMainDesc = baseDesc.filter((k) => k !== state.mainRank);
+  const order = ["BJ", "SJ", "H_MAIN", state.mainRank, ...nonMainDesc];
   const tokenMap = {
     H_MAIN: "H",
     SJ: "Y",

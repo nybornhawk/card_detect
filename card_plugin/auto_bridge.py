@@ -21,6 +21,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 PLUGIN_DIR = ROOT_DIR / "card_plugin"
 REALTIME_SCRIPT = ROOT_DIR / "realtime_card_events.py"
 VALID_MAIN_RANKS = {"2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"}
+BASE_RANK_ORDER_DESC = ["A", "K", "Q", "J", "10", "9", "8", "7", "6", "5", "4", "3", "2"]
 SEAT_TO_WEB_PLAYER = {
     "left": "up",
     "top": "partner",
@@ -40,7 +41,21 @@ def normalize_rank_text(text: Any) -> str:
     return s
 
 
-def cards_to_quick_text(cards: List[Dict[str, Any]]) -> str:
+def card_token_power(token: str, main_rank: str) -> tuple[int, int]:
+    if token == "X":
+        return (5, 0)
+    if token == "Y":
+        return (4, 0)
+    if token == "H":
+        return (3, 0)
+    if token == main_rank:
+        return (2, 0)
+    if token in BASE_RANK_ORDER_DESC:
+        return (1, BASE_RANK_ORDER_DESC.index(token))
+    return (0, 0)
+
+
+def cards_to_quick_text(cards: List[Dict[str, Any]], main_rank: str = "", sort_by_power: bool = False) -> str:
     out: List[str] = []
     for card in cards:
         rank = normalize_rank_text(card.get("rank", ""))
@@ -56,6 +71,9 @@ def cards_to_quick_text(cards: List[Dict[str, Any]]) -> str:
             continue
         if rank in VALID_MAIN_RANKS:
             out.append(rank)
+    if sort_by_power:
+        norm_main = normalize_rank_text(main_rank)
+        out.sort(key=lambda t: card_token_power(t, norm_main), reverse=True)
     return "".join(out)
 
 
@@ -140,7 +158,7 @@ class BridgeState:
                     f"收到 init_hand 但手牌数={len(cards)}（期望27），已忽略本次自动开始。"
                 )
                 return
-            hand_quick = cards_to_quick_text(cards)
+            hand_quick = cards_to_quick_text(cards, main_rank=rank, sort_by_power=True)
             self._append_event(
                 {
                     "kind": "init",
