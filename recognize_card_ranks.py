@@ -1932,6 +1932,29 @@ def detect_table_ranks(
                 strict_min_white=0.45,
                 prompt_removed_mask=prompt_removed_mask,
             ):
+                # Side/center tall joker fragments can pass template matching
+                # but fail strict white-context due to transient overlays.
+                is_joker_rank = rank in {"JOKER", "BLACK_JOKER", "RED_JOKER"}
+                cx = (x0 + x1) / 2.0
+                is_side_lane = cx <= int(w * 0.32) or cx >= int(w * 0.68)
+                if (
+                    is_joker_rank
+                    and (center_lane or is_side_lane)
+                    and glyph_aspect >= 2.4
+                    and bw <= max(24, scaled(24, w))
+                ):
+                    crop_full = img[yy0:yy1, xx0:xx1]
+                    joker_score = joker_template_score(crop_full, templates)
+                    if joker_score >= 0.50:
+                        ctx_x1 = min(w, xx1 + scaled(26, w))
+                        ctx_y1 = min(h, yy1 + scaled(38, w))
+                        ctx_white = white_context_fraction(img[yy0:ctx_y1, xx0:ctx_x1])
+                        if ctx_white >= 0.30:
+                            rank = refine_joker_rank(crop_full)
+                            out.append(
+                                DetectResult(rank=rank, score=max(score, joker_score), bbox=(xx0, yy0, xx1, yy1))
+                            )
+                            continue
                 continue
             out.append(DetectResult(rank=rank, score=score, bbox=(xx0, yy0, xx1, rank_yy1)))
             continue

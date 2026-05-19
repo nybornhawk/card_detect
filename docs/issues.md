@@ -895,3 +895,73 @@ frame 51: self=空, right=8 8 8 9 9 9
 - `frame_000002 ~ frame_000010`????? `2` ??????
 - `init_hand` ? `26/27` ??? `27/27`????????
 - ????? 15 ???????? `init_hand`?
+
+---
+
+## 13. frame_000061：left 出牌 `RED_JOKER` 漏检（`cid=123` 被 `bh>38` 标记但未最终放行）
+
+### 现象
+
+- 期望：`frame_000061` 左侧应识别出 `RED_JOKER`。
+- 实际：修复前 `final_dets=0`，该帧未产出任何 table 检测。
+- 用户观察：`07_shape_gate_component_reasons.csv` 中 `cid=123` 为 `shape_pass=False`，`drop_reason=bh>38`，怀疑“细长大王是否被提前 drop”。
+
+### 图像证据
+
+1) 修复前 shape-gate 视图（`cid=123` 落在 `bh>38` 组合中）：
+
+![frame61 shape gate before](assets/issue_frame61_joker_shape_gate_before.png)
+
+2) 修复前最终检测视图（无任何 final det）：
+
+![frame61 final before](assets/issue_frame61_joker_final_before.png)
+
+3) 修复后最终检测视图（恢复 `RED_JOKER`）：
+
+![frame61 final after](assets/issue_frame61_joker_final_after.png)
+
+### 关键定位结论
+
+`cid=123` 的关键数据如下：
+
+```text
+cid=123
+bbox=(137,275,151,324)
+bw=14, bh=49, area=358
+classify_rank -> RED_JOKER (score≈0.5747)
+joker_template_score≈0.5427
+ctx_white_full≈0.444
+```
+
+这次问题不是“在 debug csv 的 shape gate 阶段就被最终丢弃”。
+
+真实链路是：
+
+1. `cid=123` 因 `bh>38` 在 debug 视图被标记为 shape-drop；
+2. 但在主流程 `detect_table_ranks()` 中，它仍会进入 `is_tall_rank_with_suit` 分支继续分类；
+3. 分支内虽然已分类为 `RED_JOKER`，但被 `table_context_ok(strict_min_white=0.45)` 拒绝；
+4. 最终导致漏检。
+
+### 修复
+
+文件：`recognize_card_ranks.py`（`is_tall_rank_with_suit` 分支）
+
+在 `table_context_ok()` 失败后新增 Joker 专用兜底：
+
+- 仅在 `rank in {JOKER, BLACK_JOKER, RED_JOKER}` 且细长竖条形态成立时触发；
+- 复核 `joker_template_score(crop_full) >= 0.50`；
+- 复核局部白底 `ctx_white >= 0.30`；
+- 满足后按 Joker 结果放行（并保留更高置信度分数）。
+
+意图：避免侧边/中路竖排大王在短时遮挡下被严格白底门槛误杀，同时不放宽到普通 rank。
+
+### 回归结果
+
+对 `replay/raw` 全量 338 帧做 `HEAD(改前) vs 当前(改后)` 对照：
+
+- 仅 8 帧发生变化：`frame_000061`~`frame_000068`；
+- 变化全部为新增同一条检测：`RED_JOKER (136,274,152,325, score=0.5747)`；
+- 无 `JOKER` 检测被移除；
+- 无其它类型新增误检。
+
+回归报告：`tmp_seq/regression_table_head_vs_cur_frame000061_fix.json`
