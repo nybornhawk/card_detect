@@ -1922,6 +1922,7 @@ def detect_table_ranks(
             #     continue
             if score < min_score:
                 continue
+            strict_white = 0.30 if rank in {"JOKER", "BLACK_JOKER", "RED_JOKER"} else 0.45
             if not table_context_ok(
                 img,
                 xx0,
@@ -1929,7 +1930,7 @@ def detect_table_ranks(
                 xx1,
                 rank_yy1,
                 score,
-                strict_min_white=0.45,
+                strict_min_white=strict_white,
                 prompt_removed_mask=prompt_removed_mask,
             ):
                 # Side/center tall joker fragments can pass template matching
@@ -1982,6 +1983,7 @@ def detect_table_ranks(
         rank, score = pred
         if score < min_score:
             continue
+        strict_white = 0.30 if rank in {"JOKER", "BLACK_JOKER", "RED_JOKER"} else 0.45
 
         # Rank text on a real table card should be accompanied by enough white card background
         # to its right/bottom. This removes false hits on center UI texts/countdown badges.
@@ -1992,7 +1994,7 @@ def detect_table_ranks(
             xx1,
             yy1,
             score,
-            strict_min_white=0.45,
+            strict_min_white=strict_white,
             prompt_removed_mask=prompt_removed_mask,
         ):
             # Top-center vertical JOKER can be split into narrow fragments that still
