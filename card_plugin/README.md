@@ -39,7 +39,7 @@ python card_plugin/ui_only_server.py --open-browser
 - `--host` / `--port`：网页服务监听地址，默认 `127.0.0.1:8788`
 - `--open-browser`：启动后自动打开浏览器
 - 其余参数会原样透传给 `realtime_card_events.py`（例如 `--bbox`、`--fps`、`--stable-frames` 等）
-
+ 
 ## 功能
 - 录入你的 27 张手牌（主牌点数可选）。
 - 支持“快速粘贴手牌串”自动填充手牌计数。
