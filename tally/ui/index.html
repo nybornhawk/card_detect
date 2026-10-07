@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tally 掼蛋记牌</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="shell" class="shell panel-mode">
+  <header id="titlebar" class="titlebar" data-drag>
+    <div class="brand" data-drag>
+      <span id="status-dot" class="dot"></span>
+      <span class="wordmark" data-drag>Tally</span>
+      <span id="status-text" class="status-text" data-drag>启动中…</span>
+    </div>
+    <div class="actions">
+      <button id="level-btn" class="level-chip" title="级牌（点击可手动指定）">
+        <span class="lc-k">级</span><span id="level-val" class="lc-v">?</span>
+      </button>
+      <button class="icon-btn" data-cmd="mode" title="切换紧凑条 / 面板">
+        <svg viewBox="0 0 16 16"><path d="M2 4.5h12M2 8h12M2 11.5h7" /></svg>
+      </button>
+      <button class="icon-btn" data-cmd="dock" id="dock-btn" title="吸附到游戏窗口">
+        <svg viewBox="0 0 16 16"><rect x="1.5" y="3" width="8" height="10" rx="1.5"/><path d="M12 3v10M14.5 3v10"/></svg>
+      </button>
+      <button class="icon-btn" data-cmd="menu" id="menu-btn" title="更多">
+        <svg viewBox="0 0 16 16"><circle cx="3.5" cy="8" r="1.1"/><circle cx="8" cy="8" r="1.1"/><circle cx="12.5" cy="8" r="1.1"/></svg>
+      </button>
+      <button class="icon-btn close" data-cmd="close" title="退出">
+        <svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- compact strip (mode = strip) -->
+  <section id="strip" class="strip"></section>
+
+  <!-- full panel (mode = panel) -->
+  <main id="panel" class="panel">
+    <section class="card-block">
+      <div class="block-head">
+        <h2>记牌器</h2>
+        <div id="counter-meta" class="meta"></div>
+      </div>
+      <div id="counter" class="counter"></div>
+      <div class="legend">
+        <span><i class="lg-num"></i>外面还剩</span>
+        <span><i class="lg-mine"></i>我手里</span>
+        <span><i class="lg-heat"></i>对手成炸概率</span>
+      </div>
+    </section>
+
+    <section id="seats" class="seats"></section>
+
+    <section class="card-block">
+      <div class="block-head">
+        <h2>我的手牌 <span id="hand-count" class="count-pill"></span></h2>
+        <div id="out-top" class="meta"></div>
+      </div>
+      <div id="hand" class="hand"></div>
+    </section>
+
+    <section id="tips" class="tips"></section>
+
+    <section class="card-block grow">
+      <div class="block-head">
+        <h2>出牌记录</h2>
+        <div class="meta">点按误识别的一手可剔除</div>
+      </div>
+      <div id="tricks" class="tricks"></div>
+    </section>
+  </main>
+
+  <div id="empty" class="empty">
+    <div class="empty-mark">♠</div>
+    <div id="empty-title" class="empty-title">等待牌局</div>
+    <div id="empty-sub" class="empty-sub">打开「大掼蛋」，发牌后自动开始记牌。<br>本窗口不会被截图，可以放在游戏画面上。</div>
+  </div>
+
+  <div class="resize-grip" data-resize="br"></div>
+</div>
+
+<div id="level-pop" class="popover" hidden></div>
+<div id="menu-pop" class="popover menu" hidden>
+  <button data-cmd="new_game">重新开始本局记牌</button>
+  <button data-cmd="exclude" id="exclude-item">对截图隐藏本窗口 ✓</button>
+  <div class="menu-row">
+    <span>透明度</span>
+    <input id="opacity" type="range" min="45" max="100" value="94">
+  </div>
+</div>
+<div id="tooltip" class="tooltip" hidden></div>
+
+<script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

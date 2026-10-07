@@ -1,4 +1,0 @@
-{"ts": 1777043320.4719365, "frame_id": 19, "type": "play", "player": "left", "cards": [{"rank": "6", "wildcard": false}], "signature": "6", "confidence": 0.8783}
-{"ts": 1777043320.478161, "frame_id": 19, "type": "play", "player": "right", "cards": [{"rank": "6", "wildcard": false}], "signature": "6", "confidence": 0.8783}
-{"ts": 1777043430.3943682, "frame_id": 81, "type": "clear", "player": "right", "cards": [], "signature": "", "confidence": 0.0}
-{"ts": 1777043535.0788212, "frame_id": 141, "type": "clear", "player": "left", "cards": [], "signature": "", "confidence": 0.0}
