@@ -29,6 +29,9 @@ from .cards import (
     slot_total,
     sort_cards,
 )
+from .advisor import advise
+from .deduce import Profile, kept_strength, lead_flags, read_table
+from .holdings import narrate, read_holdings
 from .inference import Evidence, Inference, infer
 from .tracker import Event
 
@@ -174,6 +177,7 @@ class Game:
             if a.kind == "play":
                 suffix[a.seat] += np.array(slot_counts(a.cards, level), np.int16)
 
+        leads = lead_flags(actions)
         for i, a in enumerate(actions):
             if a.kind == "play":
                 combo = rules.classify(a.cards, level)
@@ -198,12 +202,12 @@ class Game:
                 elif a.seat == "self" and not my_hand and "self" not in finish:
                     finish["self"] = len(finish) + 1
                 if a.seat != "self" and combo:
-                    evidence.extend(self._play_evidence(a, combo, level, suffix_at[i][a.seat]))
+                    evidence.extend(self._play_evidence(a, combo, level, suffix_at[i][a.seat], leads[i]))
             else:
                 if trick is not None:
                     trick["entries"].append({"kind": "pass", "seat": a.seat})
                 if top and top[0] != a.seat and a.seat != "self" and PARTNER[a.seat] != top[0]:
-                    ev = self._pass_evidence(a.seat, top[1], suffix_at[i][a.seat])
+                    ev = self._pass_evidence(a.seat, top[1], suffix_at[i][a.seat], level)
                     if ev:
                         evidence.append(ev)
         if partial and "self" not in finish and init_hand and not my_hand:
@@ -259,53 +263,76 @@ class Game:
                 sizes[s] = n
         inf = self._infer(hidden_pool, sizes, evidence, level)
 
+        reading = read_table(level, init_hand, actions, partial, partner_known)
+        advice = None
+        if init_hand:
+            try:
+                advice = advise(level, my_hand, hidden_pool, reading, remaining, finish, inf)
+            except Exception as e:  # advice must never take the counter down with it
+                warnings.append(f"出牌建议出错：{e}")
+
         snap = {
             "number": self.number,
             "level": level,
             "levelForced": bool(self.level_override),
             "partial": partial,
             "warnings": warnings,
-            "counter": self._counter(level, mine, out_by_slot, pool, partner_slots, inf),
-            "seats": self._seats(level, played, remaining, finish, actions, partner_known, inf),
+            "counter": self._counter(level, mine, out_by_slot, pool, partner_slots, inf, reading.watch),
+            "seats": self._seats(level, played, remaining, finish, actions, partner_known, inf, reading.profiles),
             "hand": self._hand(level, my_hand, hidden_pool),
             "tricks": tricks[-14:],
             "trickCount": len(tricks),
             "inference": {"ess": round(inf.ess) if inf else 0, "oppAnyBomb": round(inf.p_opp_any_bomb, 3) if inf else None},
             "deleted": sorted(self.deleted),
+            "advice": advice,
+            "facts": [f.json() for f in reversed(reading.facts)][:40],
+            "actionCount": len(actions),
         }
         snap["tips"] = self._tips(snap, level, pool, partner_known)
+        try:
+            holds = read_holdings(level, hidden_pool, remaining, finish, actions, reading.profiles, inf, partner_known)
+        except Exception as e:  # same rule as the advice
+            holds = {"seats": {}, "pairs": []}
+            warnings.append(f"手牌推断出错：{e}")
+        for s, items in holds["seats"].items():
+            snap["seats"][s]["holds"] = items
+        snap["pairs"] = holds["pairs"]
+        # The counting sentences join the reasoning list, in play order.
+        facts = sorted(reading.facts + narrate(holds, actions, level), key=lambda f: f.at)
+        snap["facts"] = [f.json() for f in reversed(facts)][:40]
         return snap
 
     # -- evidence -----------------------------------------------------------------
 
     @staticmethod
-    def _play_evidence(a: Action, combo: rules.Combo, level, later: np.ndarray) -> list[Evidence]:
+    def _play_evidence(a: Action, combo: rules.Combo, level, later: np.ndarray, lead: bool = False) -> list[Evidence]:
+        """'Played it, so no more of it', weighted per play type (see deduce.kept_strength)."""
         out = []
-        if combo.kind in (rules.SINGLE, rules.PAIR, rules.TRIPLE, rules.FULL_HOUSE) and combo.rank:
-            slot = Card(combo.rank, "S").slot(level) if combo.rank not in (SJ, BJ) else (
-                SLOT_SJ if combo.rank == SJ else SLOT_BJ)
-            out.append(Evidence(a.seat, "kept", slot=slot, later=later))
-            if combo.kind == rules.FULL_HOUSE:
-                ranks = Counter(c.rank for c in a.cards if not c.is_wild(level))
-                for r in ranks:
-                    if r != combo.rank:
-                        out.append(Evidence(a.seat, "kept", slot=Card(r, "S").slot(level), later=later, strength=0.7))
+        if not combo.is_bomb:
+            for slot in {c.slot(level) for c in a.cards if not c.is_wild(level)}:
+                strength = kept_strength(combo, a.cards, slot, lead, level)
+                if strength > 0:
+                    out.append(Evidence(a.seat, "kept", slot=slot, later=later, strength=strength))
         elif combo.kind == rules.BOMB and combo.rank and combo.rank not in (SJ, BJ):
             out.append(Evidence(a.seat, "bomb_rest", slot=Card(combo.rank, "S").slot(level), later=later))
         return out
 
     @staticmethod
-    def _pass_evidence(seat: str, facing: Optional[rules.Combo], later: np.ndarray) -> Optional[Evidence]:
+    def _pass_evidence(seat: str, facing: Optional[rules.Combo], later: np.ndarray, level=None) -> Optional[Evidence]:
         if facing is None:
             return None
         kind = {rules.SINGLE: "pass_single", rules.PAIR: "pass_pair", rules.TRIPLE: "pass_triple"}.get(facing.kind)
         if not kind:
             return None
-        return Evidence(seat, kind, power=facing.power, later=later)
+        strength = 1.0
+        if kind == "pass_single":
+            # Passing a small single says little (players keep their cards); from a K up it is a real tell.
+            strength = 1.0 if facing.power >= slot_power(11, level) else (0.5 if facing.power >= slot_power(8, level) else 0.15)
+        return Evidence(seat, kind, power=facing.power, later=later, strength=strength)
 
     def _infer(self, pool, sizes, evidence, level) -> Optional[Inference]:
         key = (tuple(pool.tolist()), tuple(sorted(sizes.items())), level,
-               tuple((e.seat, e.kind, e.slot, e.power, tuple(e.later.tolist())) for e in evidence))
+               tuple((e.seat, e.kind, e.slot, e.power, e.strength, tuple(e.later.tolist())) for e in evidence))
         if key != self._cache_key:
             self._cache_key = key
             self._cache = infer(pool, sizes, evidence, level)
@@ -314,7 +341,7 @@ class Game:
     # -- views ----------------------------------------------------------------------
 
     @staticmethod
-    def _counter(level, mine, out_by_slot, pool, partner_slots, inf) -> list[dict]:
+    def _counter(level, mine, out_by_slot, pool, partner_slots, inf, watch=None) -> list[dict]:
         rows = []
         for slot in display_order(level):
             row = {
@@ -328,6 +355,7 @@ class Game:
                 "left": int(pool[slot]),
                 "partner": int(partner_slots[slot]),
                 "bomb": None,
+                "watch": (watch or {}).get(slot),
             }
             if inf is not None and slot < 13:
                 row["bomb"] = round(float(inf.p_opp_bomb_rank[slot]), 3)
@@ -335,7 +363,7 @@ class Game:
         return rows
 
     @staticmethod
-    def _seats(level, played, remaining, finish, actions, partner_known, inf) -> dict:
+    def _seats(level, played, remaining, finish, actions, partner_known, inf, profiles=None) -> dict:
         out = {}
         last: dict[str, Optional[Action]] = {s: None for s in SEAT_ORDER}
         for a in actions:
@@ -377,6 +405,11 @@ class Game:
                     "fourJokers": round(st.p_four_jokers, 3),
                     "topBombs": [b for b in top_bombs if b["p"] >= 0.05],
                 }
+                n = remaining[s]
+                if n is not None and 0 < n <= 10:
+                    info["likely"] = _likely_cards(st, level, n)
+            if profiles is not None and s != "self":
+                info["reads"] = _profile_reads(profiles[s], level)
             out[s] = info
         return out
 
@@ -466,3 +499,47 @@ class Game:
         if boss and hand["count"]:
             tips.append({"level": "good", "text": "你的 " + "、".join(boss[:4]) + " 现在是最大单张（炸弹除外）"})
         return tips[:6]
+
+
+# --------------------------------------------------------------------------- seat summaries
+
+
+def _likely_cards(st, level, n: int) -> list[dict]:
+    """The cards a seat most probably still holds, as (rank, expected count, P(has))."""
+    rows = []
+    for slot in range(N_SLOTS):
+        p = float(st.p_has[slot])
+        if p >= 0.45:
+            rows.append({"label": slot_label(slot, level) if slot != SLOT_WILD else "配",
+                         "slot": slot, "mean": round(float(st.mean[slot]), 1), "p": round(p, 2)})
+    rows.sort(key=lambda r: (-r["p"], -slot_power(r["slot"], level)))
+    return rows[: max(3, min(8, n))]
+
+
+def _profile_reads(prof: Profile, level) -> list[dict]:
+    """Short chips under a seat: what it led, what it cannot beat, what it must hold."""
+    from .deduce import KIND_WORD, power_label
+    out = []
+    if prof.leads:
+        first = KIND_WORD.get(prof.leads[0], "")
+        kinds = []
+        for k in prof.leads:
+            if KIND_WORD.get(k) and KIND_WORD[k] not in kinds:
+                kinds.append(KIND_WORD[k])
+        out.append({"k": "lead", "t": "首发" + first + ("" if len(kinds) <= 1 else " · 爱出" + "/".join(kinds[:3]))})
+    names = {rules.SINGLE: "单", rules.PAIR: "对", rules.TRIPLE: "三张"}
+    for kind in (rules.SINGLE, rules.PAIR, rules.TRIPLE):
+        if kind in prof.caps:
+            p = prof.caps[kind]
+            if kind == rules.SINGLE and p == slot_power(SLOT_SJ, level):
+                out.append({"k": "cap", "t": "没大王?"})
+            else:
+                out.append({"k": "cap", "t": f"{names[kind]}≤{power_label(p, level)}?"})
+    for slot, n in sorted(prof.at_least.items()):
+        out.append({"k": "holds", "t": f"≥{n}张{NATURAL[slot]}"})
+    if prof.bombs:
+        out.append({"k": "bomb", "t": "炸过 " + " ".join(f"{sz}×{NATURAL[sl]}" for sz, sl in prof.bombs)})
+    split = [NATURAL[sl] for sl in sorted(prof.no_bomb) if not any(sl == b[1] for b in prof.bombs)]
+    if split:
+        out.append({"k": "split", "t": "拆过 " + "、".join(split[:5])})
+    return out

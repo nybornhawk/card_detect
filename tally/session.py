@@ -13,11 +13,12 @@ from .vision import Observation
 
 
 class Session:
-    def __init__(self, log_path: Optional[Path] = None) -> None:
+    def __init__(self, log_dir: Optional[Path] = None) -> None:
         self.tracker = Tracker()
         self.games: list[Game] = []
         self.lock = threading.RLock()
-        self.log_path = log_path
+        self.log_dir = log_dir                  # one .jsonl per deal, read back by review.py
+        self.log_path: Optional[Path] = None
         self._snap_cache: Optional[dict] = None
 
     @property
@@ -32,6 +33,7 @@ class Session:
                 if ev.kind == "game_start":
                     self.games.append(Game(number=len(self.games) + 1))
                     self.games = self.games[-20:]
+                    self._new_log(ev.ts)
                 if self.game is not None:
                     self.game.add(ev)
             if events:
@@ -39,13 +41,23 @@ class Session:
                 self._log(events)
             return events
 
+    def _new_log(self, ts: float) -> None:
+        if not self.log_dir:
+            return
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(ts))
+        self.log_path = self.log_dir / f"{stamp}.jsonl"
+
     def _log(self, events: list[Event]) -> None:
+        self._write([ev.to_dict() for ev in events])
+
+    def _write(self, records: list[dict]) -> None:
         if not self.log_path:
             return
         try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.log_path, "a", encoding="utf-8") as f:
-                for ev in events:
-                    f.write(json.dumps(ev.to_dict(), ensure_ascii=False) + "\n")
+                for r in records:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
         except OSError:
             pass
 
@@ -55,6 +67,7 @@ class Session:
         with self.lock:
             if self.game:
                 self.game.level_override = rank or None
+                self._write([{"kind": "level_override", "level": rank or None}])
             self._snap_cache = None
 
     def toggle_play(self, play_id: int) -> None:
@@ -62,8 +75,10 @@ class Session:
             if self.game:
                 if play_id in self.game.deleted:
                     self.game.restore_play(play_id)
+                    self._write([{"kind": "restore", "play_id": play_id}])
                 else:
                     self.game.delete_play(play_id)
+                    self._write([{"kind": "delete", "play_id": play_id}])
             self._snap_cache = None
 
     def new_game(self) -> None:

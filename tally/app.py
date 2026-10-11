@@ -2,6 +2,7 @@
 
     python -m tally                       # live: find the 大掼蛋 window and count
     python -m tally --replay shots        # replay frames saved with --save-frames
+    python -m tally --review              # start in review mode (复盘), same window
 """
 from __future__ import annotations
 
@@ -23,13 +24,18 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from . import capture
+from .review import Review
 from .session import Session
 from .vision import Detector, Observation, normalise_frame
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
 APP_TITLE = "Tally 记牌助手"
-SIZES = {"panel": (440, 780), "strip": (900, 62)}
+SIZES = {"panel": (660, 900), "strip": (1000, 62)}
+PANEL_MIN_W = 420           # below ~600 px the panel stacks into one column
+LAYOUT_VERSION = "3"        # bump to drop panel sizes saved by older layouts
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Tally"
+LOG_DIR = DATA_DIR / "games"
+OLD_LOG = DATA_DIR / "events.jsonl"     # every deal in one file, before per-deal logs
 
 
 # --------------------------------------------------------------------------- worker
@@ -129,6 +135,12 @@ class Overlay(QWidget):
         super().__init__()
         self.args = args
         self.settings = QSettings("Tally", "Tally")
+        if self.settings.value("layout") != LAYOUT_VERSION:
+            self.settings.remove("panel_w")
+            self.settings.remove("panel_h")
+            self.settings.setValue("layout", LAYOUT_VERSION)
+        self.review: Optional[Review] = None     # set while looking back at logged deals
+        self.review_version = -1
         self.mode = self.settings.value("mode", "panel")
         self.docked = self.settings.value("docked", "true") == "true"
         self.exclude = (self.settings.value("exclude", "true") == "true") and not args.no_exclude
@@ -162,7 +174,9 @@ class Overlay(QWidget):
         self.restore_geometry()
 
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        self.session = Session(log_path=DATA_DIR / "events.jsonl" if not args.replay else None)
+        self.session = Session(log_dir=LOG_DIR if not args.replay else None)
+        if args.review:
+            self.toggle_review()
 
         self.push_timer = QTimer(self)
         self.push_timer.timeout.connect(self.push)
@@ -208,7 +222,8 @@ class Overlay(QWidget):
     def save_geometry(self) -> None:
         self.settings.setValue(f"pos_{self.mode}", self.pos())
         if self.mode == "panel":
-            self.settings.setValue("panel_w", self.width())
+            if not self.docked:                     # a docked width may be squeezed to fit
+                self.settings.setValue("panel_w", self.width())
             self.settings.setValue("panel_h", self.height())
         self.settings.setValue("mode", self.mode)
         self.settings.setValue("docked", "true" if self.docked else "false")
@@ -228,8 +243,11 @@ class Overlay(QWidget):
             h = SIZES["strip"][1]
             target = QRect(int(gx0 + 52), int(gy0) + 2, w, h)
         else:
-            w, h = self.width(), self.height()
-            h = min(h, area.height())
+            w = int(self.settings.value("panel_w", SIZES["panel"][0]))
+            h = min(self.height(), area.height())
+            right, left = area.right() + 6 - gx1, gx0 - area.left() + 6
+            if w > max(right, left) and max(right, left) >= PANEL_MIN_W:
+                w = int(max(right, left))       # narrow to the free space beside the game
             if gx1 + w <= area.right() + 6:
                 x = gx1 - 4
             elif gx0 - w >= area.left() - 6:
@@ -250,12 +268,37 @@ class Overlay(QWidget):
             self.game_rect = rect
             self.dock()
 
+    def toggle_review(self) -> None:
+        """Switch between the live table and looking back at logged deals (re-read on every open)."""
+        if self.review:
+            self.review = None
+            return
+        if self.args.review and self.args.review != "auto":
+            paths = [Path(self.args.review)]
+        else:
+            paths = [LOG_DIR, OLD_LOG]
+        self.review = Review([p for p in paths if p.exists()])
+        self.review_version = -1
+        if self.mode == "strip":
+            self.on_command({"cmd": "mode"})
+
     def push(self) -> None:
+        status = self.status
+        if self.review:
+            n = len(self.review.games)
+            status = ("replay", f"复盘 · 共 {n} 局" if n else "复盘 · 还没有记录的牌局")
         payload = {
-            "status": {"state": self.status[0], "text": self.status[1]},
-            "view": {"mode": self.mode, "docked": self.docked, "exclude": self.exclude, "opacity": self.opacity},
-            "snap": self.session.snapshot(),
+            "status": {"state": status[0], "text": status[1]},
+            "view": {"mode": self.mode, "docked": self.docked, "exclude": self.exclude, "opacity": self.opacity,
+                     "review": bool(self.review)},
         }
+        if self.review:
+            if self.review.version == self.review_version and self.last_push:
+                return
+            self.review_version = self.review.version
+            payload.update(self.review.state())
+        else:
+            payload["snap"] = self.session.snapshot()
         msg = json.dumps(payload, ensure_ascii=False)
         if msg != self.last_push:
             self.last_push = msg
@@ -296,6 +339,12 @@ class Overlay(QWidget):
             self.session.toggle_play(int(c["id"]))
         elif cmd == "new_game":
             self.session.new_game()
+        elif cmd == "review":
+            self.toggle_review()
+        elif cmd == "review_open" and self.review:
+            self.review.open(int(c.get("game", 0)))
+        elif cmd == "review_seek" and self.review:
+            self.review.seek(int(c.get("step", 0)))
         self.save_geometry()
         self.last_push = ""
         self.push()
@@ -316,6 +365,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--screenshot", default="", help="dev: save a picture of the window and exit")
     ap.add_argument("--screenshot-after", type=float, default=6.0)
     ap.add_argument("--mode", choices=("panel", "strip"), default="")
+    ap.add_argument("--review", nargs="?", const="auto", default="",
+                    help="start in review mode (optionally on a .jsonl file or a folder of them)")
     return ap.parse_args(argv)
 
 

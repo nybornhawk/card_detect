@@ -18,6 +18,9 @@
       <button id="level-btn" class="level-chip" title="级牌（点击可手动指定）">
         <span class="lc-k">级</span><span id="level-val" class="lc-v">?</span>
       </button>
+      <button class="icon-btn" data-cmd="review" id="review-btn" title="复盘之前的牌局">
+        <svg viewBox="0 0 16 16"><path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9"/><path d="M2.5 2.5v2.6h2.6"/><path d="M8 5.2V8l2 1.3"/></svg>
+      </button>
       <button class="icon-btn" data-cmd="mode" title="切换紧凑条 / 面板">
         <svg viewBox="0 0 16 16"><path d="M2 4.5h12M2 8h12M2 11.5h7" /></svg>
       </button>
@@ -36,40 +39,62 @@
   <!-- compact strip (mode = strip) -->
   <section id="strip" class="strip"></section>
 
-  <!-- full panel (mode = panel) -->
+  <!-- full panel (mode = panel): one column when narrow, two when wide -->
   <main id="panel" class="panel">
-    <section class="card-block">
+    <section id="review-bar" class="review-bar" hidden></section>
+
+    <section class="card-block counter-block">
       <div class="block-head">
-        <h2>记牌器</h2>
+        <h2>记牌器 · 三家手牌</h2>
         <div id="counter-meta" class="meta"></div>
       </div>
-      <div id="counter" class="counter"></div>
+      <div id="counter" class="mx"></div>
       <div class="legend">
-        <span><i class="lg-num"></i>外面还剩</span>
-        <span><i class="lg-mine"></i>我手里</span>
-        <span><i class="lg-heat"></i>对手成炸概率</span>
+        <span><i class="lg-watch"></i>开局盯牌</span>
+        <span><i class="lg-heat"></i>对手成炸</span>
+        <span><span class="hx sure">2</span>算出来有</span>
+        <span><span class="hx soft">2</span>推测有</span>
+        <span><span class="hx none">×</span>没有</span>
+        <span><span class="hx pair">3</span>两家合计</span>
+        <span><span class="hx ghost">~1</span>概率</span>
       </div>
     </section>
 
-    <section id="seats" class="seats"></section>
+    <div class="col col-a">
+      <section id="advice" class="advice"></section>
 
-    <section class="card-block">
-      <div class="block-head">
-        <h2>我的手牌 <span id="hand-count" class="count-pill"></span></h2>
-        <div id="out-top" class="meta"></div>
-      </div>
-      <div id="hand" class="hand"></div>
-    </section>
+      <section id="tips" class="tips"></section>
 
-    <section id="tips" class="tips"></section>
+      <section class="card-block facts-block">
+        <div class="block-head">
+          <h2>推理</h2>
+          <div class="meta"><span class="sure-mark">✓</span> 算出来的　<span class="likely-mark">≈</span> 推测的</div>
+        </div>
+        <div id="facts" class="facts"></div>
+      </section>
+    </div>
 
-    <section class="card-block grow">
-      <div class="block-head">
-        <h2>出牌记录</h2>
-        <div class="meta">点按误识别的一手可剔除</div>
-      </div>
-      <div id="tricks" class="tricks"></div>
-    </section>
+    <div class="col col-b">
+      <section id="seats" class="seats"></section>
+
+
+      <section class="card-block plan-block">
+        <div class="block-head">
+          <h2>我的组牌 <span id="hand-count" class="count-pill"></span></h2>
+          <div id="plan-meta" class="meta"></div>
+        </div>
+        <div id="plan" class="plan"></div>
+        <div id="out-top" class="out-top"></div>
+      </section>
+
+      <section class="card-block tricks-block">
+        <div class="block-head">
+          <h2>出牌记录</h2>
+          <div id="tricks-meta" class="meta">点按误识别的一手可剔除</div>
+        </div>
+        <div id="tricks" class="tricks"></div>
+      </section>
+    </div>
   </main>
 
   <div id="empty" class="empty">
@@ -84,6 +109,7 @@
 <div id="level-pop" class="popover" hidden></div>
 <div id="menu-pop" class="popover menu" hidden>
   <button data-cmd="new_game">重新开始本局记牌</button>
+  <button data-cmd="review" id="review-item">复盘之前的牌局</button>
   <button data-cmd="exclude" id="exclude-item">对截图隐藏本窗口 ✓</button>
   <div class="menu-row">
     <span>透明度</span>

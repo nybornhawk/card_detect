@@ -53,17 +53,68 @@ class Inference:
     p_opp_bomb_rank: np.ndarray   # P(some opponent can bomb rank i)
     p_opp_any_bomb: float
     ess: float                    # effective sample size (quality of the estimate)
+    deals: Optional[np.ndarray] = None    # (n, seats, 16) sampled hands, kept for what-if questions
+    weights: Optional[np.ndarray] = None  # (n,) normalised
+    order: tuple[str, ...] = ()
+
+    def hands(self, seat: str) -> Optional[np.ndarray]:
+        if self.deals is None or seat not in self.order:
+            return None
+        return self.deals[:, self.order.index(seat), :]
+
+    def p_beat(self, seat: str, combo, level: Optional[str]) -> tuple[float, float]:
+        """(P that `seat` can beat `combo` with the same combo type, P with a bomb).
+
+        Natural beaters only count when they do not break a 4+ set, the same
+        convention the pass evidence uses."""
+        h = self.hands(seat)
+        if h is None or combo is None:
+            return 0.0, 0.0
+        w = self.weights
+        if combo.is_bomb:
+            return 0.0, float((_bomb_beats(h, combo, level) * w).sum())
+        nat = _natural_beats(h, combo, level)
+        bomb = _bomb_beats(h, combo, level)
+        return float((nat * w).sum()), float((bomb * w).sum())
 
 
 # Likelihood tables, indexed by how many further copies the player held.
-_KEPT = np.array([1.0, 0.5, 0.3, 0.15, 0.08, 0.05, 0.05, 0.05, 0.05])
+# Calibrated on logged deals: after a single / pair the player held no more of it about 2 times in 3.
+_KEPT = np.array([1.0, 0.1, 0.05, 0.03, 0.02, 0.02, 0.02, 0.02, 0.02])
 _KEPT_SOFT = np.array([1.0, 0.8, 0.6, 0.45, 0.3, 0.2, 0.2, 0.2, 0.2])  # level cards / jokers
 
 
-def _deal(pool: np.ndarray, sizes: list[int], rng: np.random.Generator, n: int) -> np.ndarray:
-    """Random deals → counts array of shape (n, len(sizes), N_SLOTS)."""
+def _deal_leaning(pool: np.ndarray, sizes: list[int], bias: np.ndarray, rng: np.random.Generator,
+                  n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Random deals that lean the way the evidence points, plus the log factor that undoes the lean.
+
+    Cards are handed out one at a time; seat s gets the next card of slot x with
+    probability ∝ free places × bias[s, x] instead of ∝ free places. Weighting
+    each deal by prior / proposal keeps the estimate exact, while far fewer deals
+    are wasted on hands the evidence rules out (two seats that both just played
+    their 9s leave only ~2% of plain random deals usable)."""
+    sizes = _fit_sizes(pool, sizes)
     cards = np.repeat(np.arange(N_SLOTS), pool)
-    total = len(cards)
+    k = len(sizes)
+    out = np.zeros((n, k, N_SLOTS), np.int16)
+    free = np.tile(np.array(sizes, float), (n, 1))
+    log_ratio = np.zeros(n)
+    rows = np.arange(n)
+    for slot in rng.permutation(cards):
+        b = bias[:, slot][None, :]
+        weight = free * b
+        tot = weight.sum(axis=1)
+        r = rng.random(n) * tot
+        seat = (np.cumsum(weight, axis=1) < r[:, None]).sum(axis=1)
+        seat = np.minimum(seat, k - 1)
+        log_ratio += np.log(tot) - np.log(free.sum(axis=1)) - np.log(b[0, seat])
+        out[rows, seat, slot] += 1
+        free[rows, seat] -= 1
+    return out, log_ratio
+
+
+def _fit_sizes(pool: np.ndarray, sizes: list[int]) -> list[int]:
+    total = int(pool.sum())
     sizes = list(sizes)
     if sum(sizes) != total:  # recognition drift: keep proportions, fix the total
         if sum(sizes) == 0:
@@ -71,16 +122,17 @@ def _deal(pool: np.ndarray, sizes: list[int], rng: np.random.Generator, n: int) 
         scale = total / max(1, sum(sizes))
         sizes = [int(round(s * scale)) for s in sizes]
         sizes[-1] = total - sum(sizes[:-1])
-    perm = np.argsort(rng.random((n, total)), axis=1)
-    dealt = cards[perm]
-    out = np.zeros((n, len(sizes), N_SLOTS), np.int16)
-    start = 0
-    eye = np.eye(N_SLOTS, dtype=np.int16)
-    for i, sz in enumerate(sizes):
-        if sz > 0:
-            out[:, i, :] = eye[dealt[:, start : start + sz]].sum(axis=1)
-        start += sz
-    return out
+    return sizes
+
+
+def _lean(seats: list[str], evidence: list["Evidence"]) -> np.ndarray:
+    """Proposal bias per seat and slot: away from ranks a seat has shown it has no more of."""
+    bias = np.ones((len(seats), N_SLOTS))
+    idx = {s: i for i, s in enumerate(seats)}
+    for ev in evidence:
+        if ev.kind in ("kept", "bomb_rest") and ev.seat in idx and 0 <= ev.slot < N_SLOTS:
+            bias[idx[ev.seat], ev.slot] = min(bias[idx[ev.seat], ev.slot], max(0.25, 1 - 0.75 * ev.strength))
+    return bias
 
 
 def _has_single_beater(h: np.ndarray, power: int, level: Optional[str]) -> np.ndarray:
@@ -119,6 +171,58 @@ def _has_triple_beater(h: np.ndarray, power: int, level: Optional[str]) -> np.nd
         if slot_power(slot, level) > power:
             ok |= h[:, slot] == 3
     return ok
+
+
+def _run_beater(h: np.ndarray, start: int, width: int, each: int) -> np.ndarray:
+    """Some run of the same shape starting above `start` (wildcards fill gaps)."""
+    wild = h[:, SLOT_WILD]
+    last = 13 - width
+    ok = np.zeros(h.shape[0], bool)
+    for s in range(start + 1, last + 1):
+        ranks = [12 if i == -1 else i for i in range(s, s + width)]
+        miss = sum(np.maximum(0, each - h[:, r]) for r in ranks)
+        ok |= miss <= wild
+    return ok
+
+
+def _natural_beats(h: np.ndarray, combo, level: Optional[str]) -> np.ndarray:
+    from . import rules
+    k = combo.kind
+    if k == rules.SINGLE:
+        return _has_single_beater(h, combo.power, level)
+    if k == rules.PAIR:
+        return _has_pair_beater(h, combo.power, level)
+    if k == rules.TRIPLE:
+        return _has_triple_beater(h, combo.power, level)
+    if k == rules.FULL_HOUSE:
+        trip = _has_triple_beater(h, combo.power, level)
+        pairs = ((h[:, :13] >= 2) & (h[:, :13] <= 3)).sum(axis=1)
+        return trip & (pairs >= 2)
+    if k == rules.STRAIGHT:
+        return _run_beater(h, combo.power, 5, 1)
+    if k == rules.TUBE:
+        return _run_beater(h, combo.power, 3, 2)
+    if k == rules.PLATE:
+        return _run_beater(h, combo.power, 2, 3)
+    return np.zeros(h.shape[0], bool)
+
+
+def _bomb_beats(h: np.ndarray, combo, level: Optional[str]) -> np.ndarray:
+    """A bomb in the hand that beats `combo` (any bomb beats a non-bomb).
+    Straight flushes are invisible here: the samples carry no suits."""
+    nat = h[:, :13]
+    wild = h[:, SLOT_WILD][:, None]
+    size = np.where(nat >= 2, nat + wild, 0)              # best bomb size per rank, wilds included
+    four_j = (h[:, SLOT_SJ] == 2) & (h[:, SLOT_BJ] == 2)
+    if not combo.is_bomb:
+        return (size >= 4).any(axis=1) | four_j
+    tier = np.where(size >= 4, np.where(size <= 5, size * 10, size * 10 + 5), 0)
+    powers = np.array([slot_power(i, level) for i in range(13)])
+    if combo.kind == "four_jokers":
+        return np.zeros(h.shape[0], bool)
+    my_tier = combo.bomb_tier
+    stronger = (tier > my_tier) | ((tier == my_tier) & (powers[None, :] > combo.power))
+    return (stronger & (size >= 4)).any(axis=1) | four_j
 
 
 def _log_weights(deals: np.ndarray, seats: list[str], evidence: list[Evidence], level: Optional[str]) -> np.ndarray:
@@ -180,14 +284,16 @@ def infer(
     if not seats or pool.sum() == 0:
         return None
     rng = np.random.default_rng(seed)
-    deals = _deal(np.maximum(pool, 0).astype(int), [sizes[s] for s in seats], rng, n)
-    logw = _log_weights(deals, seats, evidence, level)
+    deals, log_ratio = _deal_leaning(np.maximum(pool, 0).astype(int), [sizes[s] for s in seats],
+                                     _lean(seats, evidence), rng, n)
+    logw = _log_weights(deals, seats, evidence, level) + log_ratio
     logw -= logw.max()
-    w = np.exp(logw)
-    ess = float(w.sum() ** 2 / (w ** 2).sum())
-    if ess < n * 0.03:  # evidence too sharp for the sample: temper it
-        w = np.exp(logw * 0.5)
+    # Evidence too sharp for the sample: temper it, but only as much as needed.
+    for t in (1.0, 0.85, 0.7, 0.55, 0.4, 0.3):
+        w = np.exp(logw * t)
         ess = float(w.sum() ** 2 / (w ** 2).sum())
+        if ess >= n * 0.03:
+            break
     w /= w.sum()
 
     out: dict[str, SeatStats] = {}
@@ -214,4 +320,7 @@ def infer(
         p_opp_bomb_rank=(opp_can * w[:, None]).sum(axis=0),
         p_opp_any_bomb=float((opp_any * w).sum()),
         ess=ess,
+        deals=deals,
+        weights=w,
+        order=tuple(seats),
     )
