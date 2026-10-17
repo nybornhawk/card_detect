@@ -6,7 +6,7 @@ import numpy as np
 from tally import rules
 from tally.advisor import Advisor, beaters
 from tally.cards import SLOT_BJ, SLOT_SJ, SLOT_WILD, full_deck, parse_cards, slot_counts
-from tally.deduce import STRONG, Profile, Reading, Turn, kept_strength, lead_flags, read_table
+from tally.deduce import STRONG, SURE, Profile, Reading, Turn, kept_strength, lead_flags, read_table
 from tally.holdings import _dist, narrate, read_holdings
 from tally.engine import Action, Game
 from tally.planner import best_plan, plan_summary, slot_vector
@@ -91,6 +91,22 @@ class ReadingTests(unittest.TestCase):
         r = read_table("2", hand[1:], actions(*steps), False)
         self.assertFalse(any("至少" in t for t in facts_text(r)))
 
+    def test_small_straight_that_cannot_come_back(self):
+        # 下家 leads 34567, 对家 goes over it, 下家 cannot come back.
+        steps = [("right", "3S 4H 5D 6S 7C"), ("top", "8S 9H 10D JS QC"), ("left", "pass"), ("self", "pass"),
+                 ("right", "pass")]
+        r = read_table("2", parse_cards("3H"), actions(*steps), False)
+        self.assertTrue(any("下家出小顺子" in t and "三带二" in t for t in facts_text(r)), facts_text(r))
+        self.assertEqual(r.profiles["right"].wants, [rules.FULL_HOUSE])
+        # A big straight says nothing.
+        steps[0] = ("right", "8D 9S 10H JD QS")
+        steps[1] = ("top", "9D 10S JH QD KS")
+        self.assertEqual(read_table("2", parse_cards("3H"), actions(*steps), False).profiles["right"].wants, [])
+        # Nor does one his partner 上家 went over.
+        steps = [("right", "3S 4H 5D 6S 7C"), ("top", "pass"), ("left", "8S 9H 10D JS QC"), ("self", "pass"),
+                 ("right", "pass")]
+        self.assertEqual(read_table("2", parse_cards("3H"), actions(*steps), False).profiles["right"].wants, [])
+
     def test_bomb_split_and_gone(self):
         steps = [("left", "5S"), ("self", "pass"), ("right", "pass"), ("top", "pass"),
                  ("left", "5C 5D"), ("self", "pass"), ("right", "7S 7C 7D 7H"), ("top", "pass"), ("left", "pass"),
@@ -162,9 +178,12 @@ class HoldingTests(unittest.TestCase):
             combo = rules.classify(cards, "2")
             slot = (cards[0] if rank is None else parse_cards(rank)[0]).slot("2")
             return kept_strength(combo, cards, slot, lead, "2")
-        self.assertEqual(k("KS", lead=True), STRONG)           # a single it led with
-        self.assertEqual(k("8S"), STRONG)                      # a small single to beat a card
-        self.assertLess(k("KS"), STRONG)                       # a big single may be split off a pair
+        self.assertEqual(k("KS", lead=True), SURE)             # a single it led with
+        self.assertEqual(k("8S"), STRONG)                      # a single below A to beat a card
+        self.assertEqual(k("KS"), STRONG)
+        self.assertEqual(k("AS"), 0)                           # A and up: only when it was led
+        self.assertEqual(k("SJ"), 0)
+        self.assertEqual(k("AS", lead=True), SURE)
         self.assertEqual(k("9S 9H"), STRONG)
         self.assertEqual(k("9S 9H 9D 4S 4H"), STRONG)
         self.assertEqual(k("9S 9H 9D 4S 4H", rank="4S"), STRONG)  # the pair a full house carries

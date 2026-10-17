@@ -211,7 +211,7 @@ function matrixHTML(g) {
     if (!s.known) for (const l of s.likely || []) ghost[l.slot] = l;
     const info = { key, known, holds, ghost, pairs };
     cols.forEach((row, i) => {
-      const body = s.finish ? "" : matrixCell(s, row, info);
+      const body = s.finish || row.left === 0 ? "" : matrixCell(s, row, info);
       out.push(`<div class="mx-c ${row.left === 0 ? "gone" : ""}" style="grid-row:${gr};grid-column:${i + 2}">${body}</div>`);
     });
   });

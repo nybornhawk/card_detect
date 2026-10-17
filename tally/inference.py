@@ -33,7 +33,7 @@ class Evidence:
     kind: str                 # kept | bomb_rest | pass_single | pass_pair | pass_triple
     slot: int = -1            # rank slot concerned (kept / bomb_rest)
     power: int = 0            # power to beat (pass_*)
-    strength: float = 1.0     # multiplier on how informative it is (0..1)
+    strength: float = 1.0     # how informative it is: 0..1 scales it down, above 1 sharpens it
     later: np.ndarray = field(default_factory=lambda: np.zeros(N_SLOTS, np.int16))
 
 
@@ -249,7 +249,7 @@ def _log_weights(deals: np.ndarray, seats: list[str], evidence: list[Evidence], 
             f = np.where(_has_triple_beater(h, ev.power, level), 0.6, 1.0)
         else:
             continue
-        f = 1.0 - ev.strength * (1.0 - f)
+        f = f ** ev.strength if ev.strength > 1 else 1.0 - ev.strength * (1.0 - f)
         logw += np.log(np.maximum(f, 1e-6))
     return logw
 

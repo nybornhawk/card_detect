@@ -4,6 +4,7 @@ import numpy as np
 
 from tally.cards import SLOT_BJ, parse_cards
 from tally.engine import Game
+from tally.holdings import _prior
 from tally.inference import Evidence, infer
 from tally.tracker import Event
 
@@ -80,6 +81,15 @@ class InferenceTests(unittest.TestCase):
         after = infer(pool, sizes, ev, "6")
         self.assertLess(after.seats["left"].p_has[SLOT_BJ], base.seats["left"].p_has[SLOT_BJ] * 0.6)
         self.assertGreater(after.seats["right"].p_has[SLOT_BJ], base.seats["right"].p_has[SLOT_BJ])
+
+
+class HoldingsTests(unittest.TestCase):
+    def test_prior_when_a_seat_has_fewer_cards_than_copies_out(self):
+        # 上家 has 1 card left, 4 J are out: holding 2-4 of them is impossible, not an error.
+        p = _prior(total=4, size=1, unseen=24)
+        self.assertEqual(list(p[2:]), [0, 0, 0])
+        self.assertAlmostEqual(p[1], 4 / 24)
+        self.assertAlmostEqual(p.sum(), 1)
 
 
 if __name__ == "__main__":

@@ -317,7 +317,7 @@ class Advisor:
         # Partner close to going out: send him small cards.
         if self.partner_active():
             pr = self.rem("top")
-            partner_leads = profiles["top"].leads
+            partner_leads = profiles["top"].leads + profiles["top"].wants
             if pr is not None and pr <= 4:
                 fits = (pr == 1 and a.kind == rules.SINGLE) or (pr == 2 and a.kind == rules.PAIR) or \
                        (pr == 3 and a.kind == rules.TRIPLE) or (a.kind in partner_leads and a.size <= pr)
@@ -329,8 +329,8 @@ class Advisor:
                 why.append({"t": f"对家主动出过{KIND_WORD[a.kind]}，顺着他的牌型送", "lv": "info"})
         for s in self.opp_active():
             r = self.rem(s)
-            opp_leads = profiles[s].leads
-            if a.kind in opp_leads[:2] and (r is None or r > DANGER):
+            opp_leads = profiles[s].leads[:2] + profiles[s].wants
+            if a.kind in opp_leads and (r is None or r > DANGER):
                 score -= 0.5
                 if not any(w["t"].startswith(SEAT_NAME[s] + "想走") for w in why):
                     why.append({"t": f"{SEAT_NAME[s]}想走{KIND_WORD[a.kind]}，这手可能顺了他", "lv": "warn"})

@@ -536,6 +536,7 @@ svg circle[r="1.1"] { fill: currentColor; stroke: none; }
 .mx .cell.joker-s .rk { color: #3b4250; font: 700 12px/1 var(--ui); }
 .mx .cell.wild .rk { color: var(--card-red); font: 700 12px/1 var(--ui); background: linear-gradient(180deg, #fff7dc, #f6dea0); box-shadow: inset 0 0 0 1.5px #dba23a, 0 1px 2px rgba(0, 0, 0, .35); }
 .mx .cell.level .rk { background: linear-gradient(180deg, #fff7dc, #f6dea0); box-shadow: inset 0 0 0 1.5px #dba23a, 0 1px 2px rgba(0, 0, 0, .35); }
-.mx .cell.zero .rk { opacity: .3; }
+/* a rank gone from the table keeps its column but blends into the background */
+.mx .cell.zero { visibility: hidden; }
 .mx .cell.watch::after { top: 1px; right: 1px; width: 6px; height: 6px; box-shadow: 0 0 0 1.5px rgb(var(--bg)); z-index: 2; }
 .mx-top { padding-top: 34px; }

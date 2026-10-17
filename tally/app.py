@@ -174,7 +174,7 @@ class Overlay(QWidget):
         self.restore_geometry()
 
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        self.session = Session(log_dir=LOG_DIR if not args.replay else None)
+        self.session = Session(log_dir=LOG_DIR if not args.replay else None, old_log=OLD_LOG)
         if args.review:
             self.toggle_review()
 

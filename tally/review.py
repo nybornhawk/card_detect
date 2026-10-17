@@ -20,6 +20,7 @@ from .engine import SEAT_NAME, Game, card_json
 from .tracker import Event
 
 ACTIONS = ("play", "pass")
+KEEP_GAMES = 12     # only the most recent deals are kept on disk and shown
 
 
 # --------------------------------------------------------------------------- loading
@@ -116,8 +117,8 @@ def read_records(path: Path) -> list[dict]:
     return out
 
 
-def load_games(paths: list[Path]) -> list[GameLog]:
-    """All deals with at least one action, newest first."""
+def load_games(paths: list[Path], limit: Optional[int] = None) -> list[GameLog]:
+    """Deals with at least one action, newest first (at most `limit`)."""
     games: list[GameLog] = []
     for p in paths:
         files = sorted(p.glob("*.jsonl")) if p.is_dir() else [p]
@@ -125,7 +126,7 @@ def load_games(paths: list[Path]) -> list[GameLog]:
             games.extend(split_games(read_records(f), f))
     games = [g for g in games if g.n_actions > 0]
     games.sort(key=lambda g: g.started, reverse=True)
-    return games
+    return games[:limit]
 
 
 # --------------------------------------------------------------------------- one deal
@@ -223,7 +224,7 @@ class Review:
 
     def __init__(self, paths: list[Path]) -> None:
         self.paths = paths
-        self.games = load_games(paths)
+        self.games = load_games(paths, KEEP_GAMES)
         self.lock = threading.RLock()
         self.deal: Optional[Deal] = None
         self.index = -1

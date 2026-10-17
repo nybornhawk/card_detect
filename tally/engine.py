@@ -527,6 +527,8 @@ def _profile_reads(prof: Profile, level) -> list[dict]:
             if KIND_WORD.get(k) and KIND_WORD[k] not in kinds:
                 kinds.append(KIND_WORD[k])
         out.append({"k": "lead", "t": "首发" + first + ("" if len(kinds) <= 1 else " · 爱出" + "/".join(kinds[:3]))})
+    for k in prof.wants:
+        out.append({"k": "lead", "t": f"要{KIND_WORD.get(k, '')}?"})
     names = {rules.SINGLE: "单", rules.PAIR: "对", rules.TRIPLE: "三张"}
     for kind in (rules.SINGLE, rules.PAIR, rules.TRIPLE):
         if kind in prof.caps:

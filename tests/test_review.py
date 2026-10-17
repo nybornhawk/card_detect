@@ -41,6 +41,24 @@ class LogTests(unittest.TestCase):
             self.assertEqual(log.deleted, {3})
             self.assertEqual(log.level, "5")
 
+    def test_only_the_last_twelve_deals_are_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            deal = ('{"kind": "game_start", "ts": %d, "level": "2"}\n'
+                    '{"kind": "play", "ts": %d, "seat": "left", "cards": [["3", "S"]], "play_id": 1}\n')
+            for i in range(15):
+                (d / f"20260101-{i:06d}.jsonl").write_text(deal % (i, i), encoding="utf-8")
+            empty = '{"kind": "game_start", "ts": 99, "level": "2"}\n'     # newest, but nothing played
+            (d / "20260101-000099.jsonl").write_text(empty, encoding="utf-8")
+            old = d / "events.log"
+            old.write_text(deal % (0, 0), encoding="utf-8")
+            session = Session(log_dir=d, old_log=old)
+            session._new_log(1_800_000_000)
+            names = sorted(f.name for f in d.glob("*.jsonl"))
+            self.assertEqual(names, [f"20260101-{i:06d}.jsonl" for i in range(4, 15)])   # 11 + the new deal
+            self.assertFalse(old.exists())
+            self.assertEqual(len(load_games([d], 12)), 11)
+
     def test_split_like_the_session(self):
         recs = [
             {"kind": "level", "ts": 1, "level": "2"},          # before any deal: dropped

@@ -17,6 +17,8 @@ What it looks for, each one taken from a lesson:
 * 鸽笼: partner's pair stood, both opponents passed, three of a higher rank
   are out → partner holds at least one of them.
 * 首发: the first combo a seat leads is the one it wants to run.
+* 小顺子接不回: a seat that led a small straight, got beaten and could not come
+  back over it probably wants full houses (三带二).
 * 不出单: an opponent who never leads singles is sitting on them.
 * 占了几张: who holds the rest of a rank (Holdings here, weighed in holdings.py).
 
@@ -84,6 +86,7 @@ class Profile:
     no_bomb: set = field(default_factory=set)       # natural slots it split
     bombs: list = field(default_factory=list)       # (size, slot) bombs it played
     at_least: dict = field(default_factory=dict)    # slot -> minimum count (pigeonhole)
+    wants: list = field(default_factory=list)       # combo kinds read from how it plays (not what it led)
 
 
 @dataclass
@@ -207,6 +210,7 @@ def read_table(level: Optional[str], init_hand: list[Card], actions: list, parti
     played_ranks: dict[str, dict[int, int]] = {s: defaultdict(int) for s in SEAT_ORDER}  # separate plays per slot
 
     top: Optional[tuple] = None        # (seat, combo, cards, idx)
+    trick_lead: Optional[tuple] = None  # (seat, combo) that opened the current trick
     passed: set = set()
     next_seat: Optional[str] = None
     gone_announced: set = set()
@@ -234,6 +238,7 @@ def read_table(level: Optional[str], init_hand: list[Card], actions: list, parti
             facing = top if (top is not None and top[0] != seat) else None
             if top is None or top[0] == seat:
                 # A lead.
+                trick_lead = (seat, combo)
                 if combo is not None:
                     prof.leads.append(combo.kind)
                     if len(prof.leads) == 1 and seat != "self":
@@ -264,6 +269,7 @@ def read_table(level: Optional[str], init_hand: list[Card], actions: list, parti
             passed.add(seat)
             if top is not None and seat != "self" and PARTNER[seat] != top[0] and top[1] is not None and active(seat):
                 _after_pass(add, prof, seat, top[1], pool, level, idx)
+                _small_straight_stuck(add, prof, seat, trick_lead, top, level, idx)
         # Has the trick ended?
         if top is not None:
             others = [s for s in SEAT_ORDER if s != top[0] and active(s)]
@@ -380,6 +386,26 @@ def _after_pass(add, prof: Profile, seat: str, facing: rules.Combo, pool: np.nda
              False, idx, key=f"cap-{seat}-{kind}"))
 
 
+SMALL_STRAIGHT_TOP = NATURAL.index("9")     # a straight up to 9 is a small one
+
+
+def _small_straight_stuck(add, prof: Profile, seat: str, trick_lead, top, level, idx: int) -> None:
+    """Led a small straight, an opponent went over it, and the seat cannot come back: it
+    was unloading low cards and most likely wants full houses (三带二)."""
+    if trick_lead is None or trick_lead[0] != seat or trick_lead[1] is None:
+        return
+    lead = trick_lead[1]
+    if lead.kind != rules.STRAIGHT or lead.power + 4 > SMALL_STRAIGHT_TOP:
+        return
+    if top[1].kind != rules.STRAIGHT or top[0] in (seat, PARTNER[seat]):
+        return
+    if rules.FULL_HOUSE in prof.wants:
+        return
+    prof.wants.append(rules.FULL_HOUSE)
+    add(Fact(seat, "want", f"{SEAT_NAME[seat]}出小顺子{combo_text(lead, level)}，被{SEAT_NAME[top[0]]}压了接不回"
+                           f" → 可能要三带二", False, idx, key=f"want-fh-{seat}"))
+
+
 def _labels_above(power: int, kind: str, pool: np.ndarray, level) -> list[str]:
     need = {rules.SINGLE: 1, rules.PAIR: 2, rules.TRIPLE: 3}[kind]
     wild = int(pool[SLOT_WILD])
@@ -428,14 +454,15 @@ def _trick_won(add, profiles, top, passed, pool: np.ndarray, level, partner_know
 #
 # Which plays say a seat has no more of a rank (checked on logged deals: how often
 # the seat later played that rank again as a single / pair / triple):
-#   single it led with                 0 / 32   -- "领牌第一张出的单张"
+#   single it led with                 0 / 32   -- "领牌第一张出的单张": surest of all
 #   single 9 or lower, to beat a card  3 / 23
-#   pair, triple, full house (both ranks), plate
-#   single above 9, to beat a card    12 / 45   -- often split off a pair or triple
+#   single 10-K, to beat a card       12 / 45   -- still counted: "大于等于A的牌不按出单张就断牌来算"
+#   pair, triple, full house (both ranks), plate   7 / 64
+#   single A or bigger, to beat a card  says nothing: big cards are split off pairs and triples
 #   straight, tube                     no use   -- a run takes one card, the rest can be anywhere
 # Copies that come back later mostly come back inside a straight.
 
-STRONG, WEAK = 1.0, 0.35
+STRONG, SURE = 1.0, 1.5     # SURE: weighed half again (inference raises the likelihood to this power)
 
 
 def kept_strength(combo: Optional[rules.Combo], cards: list[Card], slot: int, lead: bool, level: Optional[str]) -> float:
@@ -444,9 +471,11 @@ def kept_strength(combo: Optional[rules.Combo], cards: list[Card], slot: int, le
         return 0.0
     k = combo.kind
     if k == rules.SINGLE:
-        if lead or slot_power(slot, level) <= slot_power(NATURAL.index("9"), level):
-            return STRONG
-        return WEAK
+        if lead:
+            return SURE
+        if slot_power(slot, level) >= slot_power(NATURAL.index("A"), level):
+            return 0.0      # A, level card, jokers: very likely split off a pair or triple to beat someone
+        return STRONG
     if k in (rules.PAIR, rules.TRIPLE, rules.FULL_HOUSE, rules.PLATE):
         return STRONG       # a full house says it for the pair it carries too
     return 0.0          # straights, straight flushes, tubes; bombs are handled on their own

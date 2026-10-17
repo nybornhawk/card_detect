@@ -8,17 +8,19 @@ from pathlib import Path
 from typing import Optional
 
 from .engine import Game
+from .review import KEEP_GAMES, read_records, split_games
 from .tracker import Event, Tracker
 from .vision import Observation
 
 
 class Session:
-    def __init__(self, log_dir: Optional[Path] = None) -> None:
+    def __init__(self, log_dir: Optional[Path] = None, old_log: Optional[Path] = None) -> None:
         self.tracker = Tracker()
         self.games: list[Game] = []
         self.lock = threading.RLock()
         self.log_dir = log_dir                  # one .jsonl per deal, read back by review.py
         self.log_path: Optional[Path] = None
+        self.old_log = old_log                  # every deal in one file, from before per-deal logs
         self._snap_cache: Optional[dict] = None
 
     @property
@@ -32,7 +34,7 @@ class Session:
             for ev in events:
                 if ev.kind == "game_start":
                     self.games.append(Game(number=len(self.games) + 1))
-                    self.games = self.games[-20:]
+                    self.games = self.games[-KEEP_GAMES:]
                     self._new_log(ev.ts)
                 if self.game is not None:
                     self.game.add(ev)
@@ -46,6 +48,24 @@ class Session:
             return
         stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(ts))
         self.log_path = self.log_dir / f"{stamp}.jsonl"
+        self._prune()
+
+    def _prune(self) -> None:
+        """Keep the newest KEEP_GAMES deals on disk, counting the one just
+        starting; logs without a single play or pass are dropped too."""
+        kept = 0
+        try:
+            for f in sorted(self.log_dir.glob("*.jsonl"), reverse=True):   # names are timestamps
+                if f == self.log_path:
+                    continue
+                if kept < KEEP_GAMES - 1 and any(g.n_actions for g in split_games(read_records(f), f)):
+                    kept += 1
+                else:
+                    f.unlink()
+            if kept == KEEP_GAMES - 1 and self.old_log:
+                self.old_log.unlink(missing_ok=True)   # all older than the deals kept
+        except OSError:
+            pass
 
     def _log(self, events: list[Event]) -> None:
         self._write([ev.to_dict() for ev in events])

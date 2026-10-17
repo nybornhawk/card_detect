@@ -15,6 +15,7 @@ So the conclusions here come in two strengths:
 """
 from __future__ import annotations
 
+from math import comb
 from typing import Optional
 
 import numpy as np
@@ -30,6 +31,21 @@ from .inference import Inference
 P_NONE = 0.6         # say "has none" from this probability up
 P_EXACT = 0.6        # say "has n"
 P_SOME = 0.9         # say "has at least one"
+LIFT = 3.0           # ...and only when the plays made it this many times likelier (in odds) than the
+                     # card counts alone: a seat with 5 cards left "has no J" at 70% without anyone
+                     # having shown anything, and that is not a read
+
+
+def _prior(total: int, size: int, unseen: int) -> np.ndarray:
+    """P(seat holds k of `total` copies) from the counts alone: `size` of `unseen` hidden cards are its."""
+    k = np.arange(total + 1)
+    out = np.array([comb(total, i) * comb(unseen - total, size - i) if i <= size else 0 for i in k], float)
+    return out / max(out.sum(), 1e-12)
+
+
+def _lifted(p: float, p0: float) -> bool:
+    odds = lambda x: x / max(1e-9, 1 - x)
+    return odds(p) >= LIFT * odds(p0)
 
 
 def _dist(inf: Optional[Inference], seat: str, slot: int, top: int) -> Optional[np.ndarray]:
@@ -38,6 +54,30 @@ def _dist(inf: Optional[Inference], seat: str, slot: int, top: int) -> Optional[
         return None
     counts = np.clip(h[:, slot], 0, top)
     return np.bincount(counts, weights=inf.weights, minlength=top + 1)
+
+
+def _close(per: dict, seats, slot: int, total: int, inf: Optional[Inference]) -> None:
+    """Every seat but one is pinned down (none / exact): the last one holds the rest.
+
+    '对家+上家 = 3 张 3', then 上家 leads a single 3 → 对家 has 2. Each seat's own
+    probability can miss that, so it is said here, as likely as the others' claims together."""
+    pinned = {s: v for s, v in per.items() if v[0] in ("none", "exact")}
+    rest = [s for s in seats if s not in pinned]
+    if len(rest) != 1 or not pinned:
+        return
+    n = total - sum(v[1] for v in pinned.values())
+    if n < 0:
+        return
+    sure = all(v[3] for v in pinned.values())
+    p = 1.0 if sure else min(v[2] for v in pinned.values())
+    if not sure and inf is not None and inf.weights is not None:
+        hit = np.ones(len(inf.weights), bool)
+        for s, v in pinned.items():
+            h = inf.hands(s)
+            if h is not None:
+                hit &= h[:, slot] == v[1]
+        p = float(inf.weights[hit].sum())
+    per[rest[0]] = ("exact" if n else "none", n, p, sure)
 
 
 def read_holdings(level: Optional[str], pool: np.ndarray, remaining: dict, finish: dict, actions: list,
@@ -50,6 +90,7 @@ def read_holdings(level: Optional[str], pool: np.ndarray, remaining: dict, finis
         if a.kind == "play":
             hold.saw_play(a.seat, rules.classify(a.cards, level), a.cards, lead)
     pairs: dict[tuple, list] = {}
+    unseen = sum(remaining.get(s) or 0 for s in seats)
     for slot in display_order(level):
         total = int(pool[slot])
         h = hold.slot(slot, total, seats, remaining, profiles)
@@ -64,14 +105,17 @@ def read_holdings(level: Optional[str], pool: np.ndarray, remaining: dict, finis
             d = _dist(inf, s, slot, total)
             if d is None:
                 continue
-            if d[0] >= P_NONE:
+            size = remaining.get(s)
+            p0 = _prior(total, size, max(unseen, total)) if size is not None else np.zeros(total + 1)
+            if d[0] >= P_NONE and _lifted(d[0], p0[0]):
                 per[s] = ("none", 0, float(d[0]), False)
                 continue
             k = int(np.argmax(d[1:])) + 1
-            if d[k] >= P_EXACT:
+            if d[k] >= P_EXACT and _lifted(d[k], p0[k]):
                 per[s] = ("exact", k, float(d[k]), False)
             elif 1 - d[0] >= P_SOME:
                 per[s] = ("atleast", 1, float(1 - d[0]), False)
+        _close(per, seats, slot, total, inf)
         label = hold_label(slot)
         for s, (kind, n, p, sure) in per.items():
             why = "；".join(w for t, w in h.whys.items() if w and (t == s or kind != "none"))
