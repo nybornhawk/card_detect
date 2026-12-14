@@ -7,3 +7,6 @@ dbg/
 
 .vscode/
 .idea/
+
+# Claude Code local permissions can contain signed URLs
+.claude/settings.local.json
